@@ -21,7 +21,7 @@ concept GPDMAChannel =
 // CCR.EN == 1の場合、CLBAR/CLLRはロックされるため設定は反映されない。
 // 64KB境界配置はリンカ側で保証する。
 template<typename POSITION, GPDMAChannel CHANNEL, typename ROOT>
-inline void load_lli(
+inline void load(
     CHANNEL& channel,
     const ROOT& root
 )
@@ -34,8 +34,8 @@ inline void load_lli(
     else
     {
         using err_t = std::conditional_t<
-            !is_finalized_lli_group_v<root_t>,
-            detail::unfinalized_load_lli_error<>,
+            !is_finalized_group_v<root_t>,
+            detail::unfinalized_load_error<>,
             detail::position_error_t<POSITION, root_t>
         >;
         (void)sizeof(detail::trigger_diagnostic<err_t, detail::dependent_true_v<POSITION, ROOT>>);

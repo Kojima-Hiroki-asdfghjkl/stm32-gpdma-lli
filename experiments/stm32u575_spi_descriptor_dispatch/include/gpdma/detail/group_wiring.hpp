@@ -9,8 +9,8 @@
 namespace gpdma::detail
 {
 
-// チェーン内を再帰し、次のLLIへのCLLRを設定する。
-// current_offsetとnext_deltaは、どちらもROOT先頭からのバイトオフセット。
+// 平衡二分木チェーン内を再帰し、次のLLIへのCLLRを設定する（深さ O(log N)）。
+// current_offsetはROOT先頭からのバイトオフセット。
 template<typename NODE>
 constexpr void fixup_chain(
     NODE& node,
@@ -23,61 +23,30 @@ constexpr void fixup_chain(
     }
     else
     {
-        using next_node_t =
-            typename node_traits<NODE>::next_type;
-
-        using next_lli_t =
-            typename node_traits<
-                next_node_t
-            >::current_type;
-
-        using node_t = NODE;
-
-        constexpr uint32_t next_delta =
-            offsetof(node_t, next.current);
-
-        const uint32_t next_offset =
-            current_offset +
-            next_delta;
-
-        node.current.CLLR =
-            start_cllr<next_lli_t>(
-                next_offset
-            );
+        constexpr uint32_t left_delta =
+            static_cast<uint32_t>(offsetof(NODE, left));
+        constexpr uint32_t right_delta =
+            static_cast<uint32_t>(offsetof(NODE, right));
 
         fixup_chain(
-            node.next,
-            next_offset
+            node.left,
+            current_offset + left_delta
         );
-    }
-}
+        fixup_chain(
+            node.right,
+            current_offset + right_delta
+        );
 
-// 直線リンクのCLLRが、チェーン内の実際の配置と一致するか検査する。
-template<typename NODE>
-constexpr bool chain_links_valid(
-    const NODE& node,
-    uint32_t current_offset
-)
-{
-    if constexpr (node_traits<NODE>::last)
-    {
-        return node.current.CLLR == 0;
-    }
-    else
-    {
-        using next_node_t =
-            typename node_traits<NODE>::next_type;
-        using next_lli_t =
-            typename node_traits<next_node_t>::current_type;
+        using right_t = typename NODE::right_type;
+        using right_head_lli_t = typename node_traits<right_t>::current_type;
 
-        constexpr uint32_t next_delta =
-            offsetof(NODE, next.current);
-        const uint32_t next_offset =
-            current_offset + next_delta;
+        const uint32_t right_head_offset =
+            current_offset +
+            right_delta +
+            static_cast<uint32_t>(chain_node_offset<0, right_t>());
 
-        return
-            node.current.CLLR == start_cllr<next_lli_t>(next_offset) &&
-            chain_links_valid(node.next, next_offset);
+        chain_node_at<NODE::left_count - 1>(node.left).current.CLLR =
+            start_cllr<right_head_lli_t>(right_head_offset);
     }
 }
 
@@ -176,14 +145,14 @@ inline constexpr bool unique_wiring_rule_sources_v =
 // 宣言されたノード間ジャンプをROOT内オフセットへ解決する。
 template<typename FROM, typename TO, WiringRule... RULES, typename... CHAINS>
     requires
-        valid_node_position_v<FROM, lli_group<wiring_rules<RULES...>, CHAINS...>> &&
-        valid_node_position_v<TO, lli_group<wiring_rules<RULES...>, CHAINS...>>
+        valid_node_position_v<FROM, group<wiring_rules<RULES...>, CHAINS...>> &&
+        valid_node_position_v<TO, group<wiring_rules<RULES...>, CHAINS...>>
 constexpr void apply_wiring_rule(
-    lli_group<wiring_rules<RULES...>, CHAINS...>& root,
+    group<wiring_rules<RULES...>, CHAINS...>& root,
     jump<FROM, TO>
 )
 {
-    using root_t = lli_group<wiring_rules<RULES...>, CHAINS...>;
+    using root_t = group<wiring_rules<RULES...>, CHAINS...>;
     using from_t = node_position_traits_impl<std::remove_cvref_t<FROM>, root_t>;
     using to_t = node_position_traits_impl<std::remove_cvref_t<TO>, root_t>;
 
@@ -227,13 +196,13 @@ constexpr void apply_wiring_rule(
 
 // 宣言されたノード終端指定を適用する。
 template<typename POSITION, WiringRule... RULES, typename... CHAINS>
-    requires valid_node_position_v<POSITION, lli_group<wiring_rules<RULES...>, CHAINS...>>
+    requires valid_node_position_v<POSITION, group<wiring_rules<RULES...>, CHAINS...>>
 constexpr void apply_wiring_rule(
-    lli_group<wiring_rules<RULES...>, CHAINS...>& root,
+    group<wiring_rules<RULES...>, CHAINS...>& root,
     end_node<POSITION>
 )
 {
-    using root_t = lli_group<wiring_rules<RULES...>, CHAINS...>;
+    using root_t = group<wiring_rules<RULES...>, CHAINS...>;
     using position_t = node_position_traits_impl<std::remove_cvref_t<POSITION>, root_t>;
 
     auto& node = chain_node_at<position_t::node_index>(
@@ -254,7 +223,7 @@ constexpr void apply_wiring_rules(
 // チェーンがなくなったら再帰を終了する
 template<WiringRule... RULES>
 constexpr void fixup_group(
-    lli_group<wiring_rules<RULES...>>&,
+    group<wiring_rules<RULES...>>&,
     uint32_t
 )
 {
@@ -262,7 +231,7 @@ constexpr void fixup_group(
 
 template<WiringRule... RULES, typename HEAD>
 constexpr void connect_group_lists(
-    lli_group<wiring_rules<RULES...>, HEAD>&,
+    group<wiring_rules<RULES...>, HEAD>&,
     uint32_t
 )
 {
@@ -270,12 +239,12 @@ constexpr void connect_group_lists(
 
 template<WiringRule... RULES, typename HEAD, typename NEXT, typename... TAIL>
 constexpr void connect_group_lists(
-    lli_group<wiring_rules<RULES...>, HEAD, NEXT, TAIL...>& group,
+    group<wiring_rules<RULES...>, HEAD, NEXT, TAIL...>& grp,
     uint32_t base_offset
 )
 {
-    using group_t = lli_group<wiring_rules<RULES...>, HEAD, NEXT, TAIL...>;
-    using tail_group_t = lli_group<wiring_rules<>, NEXT, TAIL...>;
+    using group_t = group<wiring_rules<RULES...>, HEAD, NEXT, TAIL...>;
+    using tail_group_t = group<wiring_rules<>, NEXT, TAIL...>;
 
     if constexpr (
         std::is_same_v<
@@ -296,12 +265,12 @@ constexpr void connect_group_lists(
             offsetof(tail_group_t, head) +
             offsetof(NEXT, chain);
 
-        chain_node_at<tail_index>(group.head.chain).current.CLLR =
+        chain_node_at<tail_index>(grp.head.chain).current.CLLR =
             start_cllr<next_lli_t>(next_chain_offset);
     }
 
     connect_group_lists(
-        group.tail,
+        grp.tail,
         base_offset + offsetof(group_t, tail)
     );
 }
@@ -312,16 +281,16 @@ template<
     typename... TAIL
 >
 constexpr void fixup_group(
-    lli_group<
+    group<
         wiring_rules<RULES...>,
         HEAD,
         TAIL...
-    >& group,
+    >& grp,
     uint32_t base_offset
 )
 {
     using group_t =
-        lli_group<
+        group<
             wiring_rules<RULES...>,
             HEAD,
             TAIL...
@@ -329,7 +298,7 @@ constexpr void fixup_group(
 
     // このチェーンの開始位置を、入れ子グループのオフセットに加算する。
     fixup_chain(
-        group.head.chain,
+        grp.head.chain,
         base_offset +
         offsetof(group_t, head) +
         offsetof(HEAD, chain)
@@ -344,7 +313,7 @@ constexpr void fixup_group(
         );
 
     fixup_group(
-        group.tail,
+        grp.tail,
         next_group_offset
     );
 }
@@ -357,17 +326,17 @@ template<
     bool ExplicitEnd
 >
 consteval auto instantiate_list(
-    const lli_list<GroupTag, ListTag, Chain, ExplicitEnd>& list
+    const list<GroupTag, ListTag, Chain, ExplicitEnd>& value
 )
 {
-    using instanced_list_t = lli_list<
+    using instanced_list_t = list<
         instanced_tag<InstanceTag, GroupTag>,
         ListTag,
         Chain,
         ExplicitEnd
     >;
 
-    return instanced_list_t{list.chain};
+    return instanced_list_t{value.chain};
 }
 
 template<typename InstanceTag, typename List>
@@ -380,9 +349,9 @@ template<
     typename Chain,
     bool ExplicitEnd
 >
-struct instantiate_list_type<InstanceTag, lli_list<GroupTag, ListTag, Chain, ExplicitEnd>>
+struct instantiate_list_type<InstanceTag, list<GroupTag, ListTag, Chain, ExplicitEnd>>
 {
-    using type = lli_list<
+    using type = list<
         instanced_tag<InstanceTag, GroupTag>,
         ListTag,
         Chain,
@@ -468,7 +437,7 @@ struct item_inner_rules
 };
 
 template<WiringRule... RULES, typename HEAD, typename... TAIL>
-struct item_inner_rules<lli_group<wiring_rules<RULES...>, HEAD, TAIL...>>
+struct item_inner_rules<group<wiring_rules<RULES...>, HEAD, TAIL...>>
 {
     using type = wiring_rules<RULES...>;
 };
@@ -632,43 +601,18 @@ template<typename... ITEMS>
 using first_bad_build_item_error_t =
     typename first_bad_build_item_error<ITEMS...>::type;
 
-template<typename... RULES>
-struct first_bad_append_rule_error
-{
-    using type = void;
-};
-
-template<typename HEAD, typename... TAIL>
-struct first_bad_append_rule_error<HEAD, TAIL...>
-{
-    using head_t = std::remove_cvref_t<HEAD>;
-    using type = std::conditional_t<
-        is_finalized_lli_group_impl_v<head_t>,
-        finalized_group_immutable_error<>,
-        std::conditional_t<
-            !WiringRule<head_t>,
-            invalid_append_wiring_rule_error<head_t>,
-            typename first_bad_append_rule_error<TAIL...>::type
-        >
-    >;
-};
-
-template<typename... RULES>
-using first_bad_append_rule_error_t =
-    typename first_bad_append_rule_error<RULES...>::type;
-
 template<typename HEAD, typename... TAIL>
 constexpr auto prepend_raw_list(
     const HEAD& head,
-    const lli_group<wiring_rules<>, TAIL...>& tail
+    const group<wiring_rules<>, TAIL...>& tail
 )
 {
-    return lli_group<wiring_rules<>, HEAD, TAIL...>{head, tail};
+    return group<wiring_rules<>, HEAD, TAIL...>{head, tail};
 }
 
 template<WiringRule... RULES, typename TAIL_GROUP>
 constexpr auto prepend_raw_group(
-    const lli_group<wiring_rules<RULES...>>&,
+    const group<wiring_rules<RULES...>>&,
     const TAIL_GROUP& tail
 )
 {
@@ -677,7 +621,7 @@ constexpr auto prepend_raw_group(
 
 template<WiringRule... RULES, typename HEAD, typename... TAIL, typename TAIL_GROUP>
 constexpr auto prepend_raw_group(
-    const lli_group<wiring_rules<RULES...>, HEAD, TAIL...>& group,
+    const group<wiring_rules<RULES...>, HEAD, TAIL...>& group,
     const TAIL_GROUP& tail
 )
 {
@@ -686,7 +630,7 @@ constexpr auto prepend_raw_group(
 
 constexpr auto concat_items_to_raw_group()
 {
-    return lli_group<wiring_rules<>>{};
+    return group<wiring_rules<>>{};
 }
 
 template<typename HEAD, typename... TAIL>
@@ -708,44 +652,44 @@ constexpr auto concat_items_to_raw_group(const HEAD& head, const TAIL&... tail)
 
 template<typename CombinedRules, typename... LISTS>
 constexpr auto retag_group_rules(
-    const lli_group<wiring_rules<>, LISTS...>& raw
+    const group<wiring_rules<>, LISTS...>& raw
 )
 {
     if constexpr (sizeof...(LISTS) == 0)
     {
-        return lli_group<CombinedRules>{};
+        return group<CombinedRules>{};
     }
     else
     {
-        return lli_group<CombinedRules, LISTS...>{raw.head, raw.tail};
+        return group<CombinedRules, LISTS...>{raw.head, raw.tail};
     }
 }
 
 template<typename InstanceTag, WiringRule... RULES>
 consteval auto instantiate_group_raw(
-    const lli_group<wiring_rules<RULES...>>&
+    const group<wiring_rules<RULES...>>&
 )
 {
     using instanced_rules_t =
         instantiate_rules_t<InstanceTag, wiring_rules<RULES...>>;
-    return lli_group<instanced_rules_t>{};
+    return group<instanced_rules_t>{};
 }
 
 template<typename InstanceTag, WiringRule... RULES, typename HEAD, typename... TAIL>
 consteval auto instantiate_group_raw(
-    const lli_group<wiring_rules<RULES...>, HEAD, TAIL...>& group
+    const group<wiring_rules<RULES...>, HEAD, TAIL...>& grp
 )
 {
     using instanced_rules_t =
         instantiate_rules_t<InstanceTag, wiring_rules<RULES...>>;
 
-    return lli_group<
+    return group<
         instanced_rules_t,
         instantiate_list_type_t<InstanceTag, HEAD>,
         instantiate_list_type_t<InstanceTag, TAIL>...
     >{
-        instantiate_list<InstanceTag>(group.head),
-        instantiate_group_raw<InstanceTag>(group.tail)
+        instantiate_list<InstanceTag>(grp.head),
+        instantiate_group_raw<InstanceTag>(grp.tail)
     };
 }
 
@@ -753,7 +697,7 @@ void consteval_root_validation_failed();
 
 template<typename CombinedRules, typename... LISTS>
 consteval void wire_and_validate_group(
-    lli_group<CombinedRules, LISTS...>& root
+    group<CombinedRules, LISTS...>& root
 )
 {
     fixup_group(root, 0);
@@ -769,19 +713,19 @@ consteval void wire_and_validate_group(
 
 template<WiringRule... RULES, typename HEAD, typename... TAIL>
 consteval auto finalize_validated_mutable_group(
-    const lli_group<wiring_rules<RULES...>, HEAD, TAIL...>& root
+    const group<wiring_rules<RULES...>, HEAD, TAIL...>& root
 )
 {
-    using raw_group_t = lli_group<wiring_rules<>, HEAD, TAIL...>;
-    using finalized_t = finalized_lli_group<HEAD, TAIL...>;
+    using raw_group_t = group<wiring_rules<>, HEAD, TAIL...>;
+    using finalized_t = finalized_group<HEAD, TAIL...>;
 
     static_assert(
-        sizeof(finalized_t) == sizeof(lli_group<wiring_rules<RULES...>, HEAD, TAIL...>),
-        "finalized_lli_group must match lli_group size"
+        sizeof(finalized_t) == sizeof(group<wiring_rules<RULES...>, HEAD, TAIL...>),
+        "finalized_group must match group size"
     );
     static_assert(
         offsetof(finalized_t, root) == 0,
-        "finalized_lli_group root member must start at offset 0"
+        "finalized_group root member must start at offset 0"
     );
 
     if (!validate_root_impl(root))

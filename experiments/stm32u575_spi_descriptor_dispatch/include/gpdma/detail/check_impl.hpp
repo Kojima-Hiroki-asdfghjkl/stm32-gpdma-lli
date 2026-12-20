@@ -14,30 +14,43 @@ namespace gpdma::detail
 // 2Dレジスタ使用判定（Ch0..11の1D専用チャネル誤用防止など）
 // ============================================================================
 
-template<std::size_t ChainIndex, std::size_t NodeIndex, typename ROOT>
-consteval bool root_type_uses_2d_impl()
+template<typename NODE>
+consteval bool chain_type_uses_2d_impl()
 {
-    using root_t = mutable_group_type_t<ROOT>;
-    using chain_t = typename group_chain_type<ChainIndex, root_t>::type;
-    using node_t = typename chain_node_type<NodeIndex, chain_t>::type;
-    using lli_t = typename node_traits<node_t>::current_type;
-
-    if constexpr (has_ctr3<lli_t>::value || has_cbr2<lli_t>::value)
+    if constexpr (node_traits<NODE>::last)
     {
-        return true;
-    }
-    else if constexpr (NodeIndex + 1 < node_traits<chain_t>::size)
-    {
-        return root_type_uses_2d_impl<ChainIndex, NodeIndex + 1, root_t>();
-    }
-    else if constexpr (ChainIndex + 1 < group_traits<root_t>::chain_count)
-    {
-        return root_type_uses_2d_impl<ChainIndex + 1, 0, root_t>();
+        using lli_t = typename node_traits<NODE>::current_type;
+        return has_ctr3<lli_t>::value || has_cbr2<lli_t>::value;
     }
     else
     {
+        return
+            chain_type_uses_2d_impl<typename NODE::left_type>() ||
+            chain_type_uses_2d_impl<typename NODE::right_type>();
+    }
+}
+
+template<typename GROUP>
+consteval bool group_type_uses_2d_impl()
+{
+    if constexpr (group_traits<GROUP>::chain_count == 0)
+    {
         return false;
     }
+    else
+    {
+        using tail_t = typename group_traits<GROUP>::tail_type;
+        using head_chain_t = typename group_chain_type<0, GROUP>::type;
+        return
+            chain_type_uses_2d_impl<head_chain_t>() ||
+            group_type_uses_2d_impl<tail_t>();
+    }
+}
+
+template<typename ROOT>
+consteval bool root_type_uses_2d_impl()
+{
+    return group_type_uses_2d_impl<mutable_group_type_t<ROOT>>();
 }
 
 template<typename ROOT>
@@ -56,7 +69,7 @@ constexpr bool uses_2d_registers_root_impl(const ROOT& root)
         {
             return false;
         }
-        else if constexpr (root_type_uses_2d_impl<0, 0, root_t>())
+        else if constexpr (root_type_uses_2d_impl<root_t>())
         {
             return true;
         }
@@ -79,39 +92,35 @@ constexpr bool uses_2d_registers_root_impl(const ROOT& root)
 // GPDMA USEF（User Setting Error）予防のためのレジスタ値整合検査
 // ============================================================================
 
-template<
-    std::size_t ChainIndex,
-    std::size_t NodeIndex,
-    WiringRule... RULES,
-    typename... CHAINS
->
-constexpr bool chain_node_settings_valid(
-    const lli_group<wiring_rules<RULES...>, CHAINS...>& root
-)
+template<typename NODE>
+constexpr bool chain_settings_valid_impl(const NODE& node)
 {
-    using root_t = lli_group<wiring_rules<RULES...>, CHAINS...>;
-    using chain_t = typename group_chain_type<ChainIndex, root_t>::type;
-
-    const auto& cur =
-        chain_node_at<NodeIndex>(group_chain_at<ChainIndex>(root)).current;
-
-    if (!valid_gpdma_register_settings(cur))
+    if constexpr (node_traits<NODE>::last)
     {
-        return false;
-    }
-
-    if constexpr (NodeIndex + 1 < node_traits<chain_t>::size)
-    {
-        return chain_node_settings_valid<ChainIndex, NodeIndex + 1>(root);
-    }
-    else if constexpr (ChainIndex + 1 < sizeof...(CHAINS))
-    {
-        return chain_node_settings_valid<ChainIndex + 1, 0>(root);
+        return valid_gpdma_register_settings(node.current);
     }
     else
     {
-        return true;
+        return
+            chain_settings_valid_impl(node.left) &&
+            chain_settings_valid_impl(node.right);
     }
+}
+
+template<WiringRule... RULES>
+constexpr bool group_settings_valid_impl(const group<wiring_rules<RULES...>>&)
+{
+    return true;
+}
+
+template<WiringRule... RULES, typename HEAD, typename... TAIL>
+constexpr bool group_settings_valid_impl(
+    const group<wiring_rules<RULES...>, HEAD, TAIL...>& grp
+)
+{
+    return
+        chain_settings_valid_impl(grp.head.chain) &&
+        group_settings_valid_impl(grp.tail);
 }
 
 template<typename ROOT>
@@ -133,13 +142,13 @@ constexpr bool validate_node_settings_impl(const ROOT& root)
         else
         {
             bool base_ok = false;
-            if constexpr (is_finalized_lli_group_v<root_t>)
+            if constexpr (is_finalized_group_v<root_t>)
             {
-                base_ok = chain_node_settings_valid<0, 0>(root.root);
+                base_ok = group_settings_valid_impl(root.root);
             }
             else
             {
-                base_ok = chain_node_settings_valid<0, 0>(root);
+                base_ok = group_settings_valid_impl(root);
             }
             if (!base_ok)
             {
@@ -197,15 +206,21 @@ constexpr bool validate_entry_init_impl(const ROOT& root)
         {
             return true;
         }
+        else if constexpr (
+            !std::is_standard_layout_v<root_t> ||
+            sizeof(root_t) > 0x10000U
+        )
+        {
+            return false;
+        }
         else
         {
-            if (!validate_root_impl(root))
+            constexpr std::size_t total = root_total_nodes<root_t>();
+            const auto nodes = summarize_root_nodes(root);
+            if (!node_summaries_links_valid(nodes))
             {
                 return false;
             }
-
-            constexpr std::size_t total = root_total_nodes<root_t>();
-            const auto nodes = summarize_root_nodes(root);
 
             std::array<bool, total> visited{};
             int32_t cur = static_cast<int32_t>(root_flat_node_index<EntryPosition, root_t>());
@@ -322,14 +337,20 @@ constexpr bool validate_no_empty_loops_entry_impl(const ROOT& root)
         {
             return true;
         }
+        else if constexpr (
+            !std::is_standard_layout_v<root_t> ||
+            sizeof(root_t) > 0x10000U
+        )
+        {
+            return false;
+        }
         else
         {
-            if (!validate_root_impl(root))
+            const auto nodes = summarize_root_nodes(root);
+            if (!node_summaries_links_valid(nodes))
             {
                 return false;
             }
-
-            const auto nodes = summarize_root_nodes(root);
             return validate_no_empty_loops_from_node(
                 nodes,
                 root_flat_node_index<EntryPosition, root_t>()
@@ -354,15 +375,21 @@ constexpr bool validate_no_empty_loops_all_impl(const ROOT& root)
         {
             return true;
         }
+        else if constexpr (
+            !std::is_standard_layout_v<root_t> ||
+            sizeof(root_t) > 0x10000U
+        )
+        {
+            return false;
+        }
         else
         {
-            if (!validate_root_impl(root))
+            constexpr std::size_t total = root_total_nodes<root_t>();
+            const auto nodes = summarize_root_nodes(root);
+            if (!node_summaries_links_valid(nodes))
             {
                 return false;
             }
-
-            constexpr std::size_t total = root_total_nodes<root_t>();
-            const auto nodes = summarize_root_nodes(root);
 
             std::array<bool, total> has_incoming{};
             for (std::size_t i = 0; i < total; ++i)
@@ -477,15 +504,21 @@ constexpr bool all_nodes_reachable_impl(const ROOT& root)
         {
             return true;
         }
+        else if constexpr (
+            !std::is_standard_layout_v<root_t> ||
+            sizeof(root_t) > 0x10000U
+        )
+        {
+            return false;
+        }
         else
         {
-            if (!validate_root_impl(root))
+            constexpr std::size_t total = root_total_nodes<root_t>();
+            const auto nodes = summarize_root_nodes(root);
+            if (!node_summaries_links_valid(nodes))
             {
                 return false;
             }
-
-            constexpr std::size_t total = root_total_nodes<root_t>();
-            const auto nodes = summarize_root_nodes(root);
 
             std::array<bool, total> visited{};
             int32_t cur = static_cast<int32_t>(root_flat_node_index<EntryPosition, root_t>());
@@ -528,15 +561,21 @@ constexpr bool is_acyclic_impl(const ROOT& root)
         {
             return true;
         }
+        else if constexpr (
+            !std::is_standard_layout_v<root_t> ||
+            sizeof(root_t) > 0x10000U
+        )
+        {
+            return false;
+        }
         else
         {
-            if (!validate_root_impl(root))
+            constexpr std::size_t total = root_total_nodes<root_t>();
+            const auto nodes = summarize_root_nodes(root);
+            if (!node_summaries_links_valid(nodes))
             {
                 return false;
             }
-
-            constexpr std::size_t total = root_total_nodes<root_t>();
-            const auto nodes = summarize_root_nodes(root);
 
             std::array<bool, total> visited{};
             int32_t cur = static_cast<int32_t>(root_flat_node_index<EntryPosition, root_t>());

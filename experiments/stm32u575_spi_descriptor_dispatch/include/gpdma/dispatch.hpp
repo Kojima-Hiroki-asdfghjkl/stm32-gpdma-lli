@@ -8,15 +8,15 @@
 
 #include "gpdma/step.hpp"
 #include "gpdma/group.hpp"
-#include "gpdma/validation.hpp"
+#include "gpdma/check.hpp"
 #include "gpdma/detail/dispatch_meta.hpp"
 #include "gpdma/detail/dispatch_impl.hpp"
 
-namespace gpdma
+namespace gpdma::check
 {
 
 template<typename ExecutorImage, std::size_t StepCount>
-constexpr bool uses_2d_registers(const descriptor_step<ExecutorImage> (&steps)[StepCount])
+constexpr bool uses_2d(const descriptor_step<ExecutorImage> (&steps)[StepCount])
 {
     if constexpr (has_ctr3<ExecutorImage>::value || has_cbr2<ExecutorImage>::value)
     {
@@ -36,7 +36,7 @@ constexpr bool uses_2d_registers(const descriptor_step<ExecutorImage> (&steps)[S
 }
 
 template<typename ExecutorImage, std::size_t StepCount>
-constexpr bool uses_2d_registers(const std::array<descriptor_step<ExecutorImage>, StepCount>& steps)
+constexpr bool uses_2d(const std::array<descriptor_step<ExecutorImage>, StepCount>& steps)
 {
     if constexpr (has_ctr3<ExecutorImage>::value || has_cbr2<ExecutorImage>::value)
     {
@@ -56,13 +56,21 @@ constexpr bool uses_2d_registers(const std::array<descriptor_step<ExecutorImage>
 }
 
 template<typename... StepImages>
-constexpr bool uses_2d_registers(const descriptor_step_chain<StepImages...>& steps)
+constexpr bool uses_2d(const descriptor_step_chain<StepImages...>& steps)
 {
     return detail::step_chain_uses_2d_impl<0>(steps);
 }
 
 template<typename ExecutorImage, std::size_t StepCount>
-constexpr bool validate_step_settings(
+constexpr bool uses_2d(
+    const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+)
+{
+    return uses_2d(steps.steps);
+}
+
+template<typename ExecutorImage, std::size_t StepCount>
+constexpr bool settings(
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
 {
@@ -85,7 +93,7 @@ constexpr bool validate_step_settings(
 }
 
 template<typename ExecutorImage, std::size_t StepCount>
-constexpr bool validate_step_settings(
+constexpr bool settings(
     const std::array<descriptor_step<ExecutorImage>, StepCount>& steps
 )
 {
@@ -107,10 +115,23 @@ constexpr bool validate_step_settings(
 }
 
 template<typename... StepImages>
-constexpr bool validate_step_settings(const descriptor_step_chain<StepImages...>& steps)
+constexpr bool settings(const descriptor_step_chain<StepImages...>& steps)
 {
     return detail::validate_step_chain_settings_impl<0>(steps);
 }
+
+template<typename ExecutorImage, std::size_t StepCount>
+constexpr bool settings(
+    const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+)
+{
+    return settings(steps.steps);
+}
+
+} // namespace gpdma::check
+
+namespace gpdma
+{
 
 template<
     typename SelectorPosition,
@@ -135,12 +156,12 @@ consteval auto make_dispatch_pair(SelectorLLI selector)
             detail::invalid_selector_lli_error<SelectorLLI>,
             detail::dependent_true_v<SelectorLLI, ExecutorLLI>
         >);
-        return make_lli(LLI_12BSD_t{}, ExecutorLLI{});
+        return make_chain(LLI_12BSD_t{}, ExecutorLLI{});
     }
     else
     {
         selector.CLLR = 0;
-        return make_lli(selector, ExecutorLLI{});
+        return make_chain(selector, ExecutorLLI{});
     }
 }
 
@@ -154,12 +175,12 @@ consteval auto make_dispatch_pair(SelectorLLI selector, ExecutorLLI initial_exec
             detail::invalid_selector_lli_error<SelectorLLI>,
             detail::dependent_true_v<SelectorLLI, ExecutorLLI>
         >);
-        return make_lli(LLI_12BSD_t{}, initial_executor);
+        return make_chain(LLI_12BSD_t{}, initial_executor);
     }
     else
     {
         selector.CLLR = 0;
-        return make_lli(selector, initial_executor);
+        return make_chain(selector, initial_executor);
     }
 }
 
@@ -186,6 +207,11 @@ public:
     template<typename ExecutorImage>
     using step_for = typename core_t::template step_for<ExecutorImage>;
 
+    template<typename ExecutorImage, std::size_t StepCount>
+        requires (StepCount > 0)
+    using fixed_step_chain_for =
+        typename core_t::template fixed_step_chain_for<ExecutorImage, StepCount>;
+
     static constexpr uint32_t selector_to_executor_cllr =
         core_t::selector_to_executor_cllr;
 
@@ -205,8 +231,8 @@ public:
 
     template<typename ExecutorImage, std::size_t StepCount, std::convertible_to<ExecutorImage>... Args>
         requires (sizeof...(Args) == StepCount && StepCount > 0)
-    static constexpr std::array<detail::safe_descriptor_step_t<ExecutorImage>, StepCount> make_step_ring(
-        const std::array<detail::safe_descriptor_step_t<ExecutorImage>, StepCount>& self,
+    static constexpr std::array<descriptor_step<ExecutorImage>, StepCount> make_step_ring(
+        const std::array<descriptor_step<ExecutorImage>, StepCount>& self,
         root_type& execution_root,
         const Args&... executors
     )
@@ -216,8 +242,50 @@ public:
 
     template<typename ExecutorImage, std::size_t StepCount, std::convertible_to<ExecutorImage>... Args>
         requires (sizeof...(Args) == StepCount && StepCount > 0)
-    static constexpr std::array<detail::safe_descriptor_step_t<ExecutorImage>, StepCount> make_steps(
-        const std::array<detail::safe_descriptor_step_t<ExecutorImage>, StepCount>& self,
+    static constexpr std::array<descriptor_step<ExecutorImage>, StepCount> make_steps(
+        const std::array<descriptor_step<ExecutorImage>, StepCount>& self,
+        root_type& execution_root,
+        const Args&... executors
+    )
+    {
+        return core_t::template make_steps<ExecutorImage, StepCount>(self, execution_root, executors...);
+    }
+
+    template<typename FirstImage, typename... RestImages>
+        requires (std::convertible_to<const RestImages&, std::remove_cvref_t<FirstImage>> && ...)
+    static consteval auto plan_fixed_step_ring(
+        const FirstImage& first,
+        const RestImages&... rest
+    )
+    {
+        return core_t::plan_fixed_step_ring(first, rest...);
+    }
+
+    template<typename FirstImage, typename... RestImages>
+        requires (std::convertible_to<const RestImages&, std::remove_cvref_t<FirstImage>> && ...)
+    static consteval auto plan_fixed_steps(
+        const FirstImage& first,
+        const RestImages&... rest
+    )
+    {
+        return core_t::plan_fixed_steps(first, rest...);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount, std::convertible_to<ExecutorImage>... Args>
+        requires (sizeof...(Args) == StepCount && StepCount > 0)
+    static constexpr fixed_descriptor_step_chain<ExecutorImage, StepCount> make_step_ring(
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& self,
+        root_type& execution_root,
+        const Args&... executors
+    )
+    {
+        return core_t::template make_step_ring<ExecutorImage, StepCount>(self, execution_root, executors...);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount, std::convertible_to<ExecutorImage>... Args>
+        requires (sizeof...(Args) == StepCount && StepCount > 0)
+    static constexpr fixed_descriptor_step_chain<ExecutorImage, StepCount> make_steps(
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& self,
         root_type& execution_root,
         const Args&... executors
     )
@@ -248,6 +316,17 @@ public:
     }
 
     template<typename ExecutorImage, std::size_t StepCount, std::size_t StartIndex = 0>
+    static constexpr void initialize_selector(
+        root_type& image,
+        root_type& execution_root,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps,
+        start_at<StartIndex> start = {}
+    )
+    {
+        core_t::initialize_selector(image, execution_root, steps, start);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount, std::size_t StartIndex = 0>
     static constexpr void connect_selector(
         root_type& root,
         const descriptor_step<ExecutorImage> (&steps)[StepCount],
@@ -267,24 +346,158 @@ public:
         core_t::connect_selector(root, steps, start);
     }
 
-    template<typename ExecutorImage, std::size_t StepCount>
+    template<typename ExecutorImage, std::size_t StepCount, std::size_t StartIndex = 0>
+    static constexpr void connect_selector(
+        root_type& root,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps,
+        start_at<StartIndex> start = {}
+    )
+    {
+        core_t::connect_selector(root, steps, start);
+    }
+
+    template<RuntimeDispatchPolicy Policy = auto_dispatch, typename ExecutorImage, std::size_t StepCount>
     static constexpr bool connect_selector(
         root_type& root,
         const descriptor_step<ExecutorImage> (&steps)[StepCount],
-        std::size_t start_index
+        std::size_t start_index,
+        Policy policy = {}
     )
     {
-        return core_t::connect_selector(root, steps, start_index);
+        return core_t::template connect_selector<Policy>(root, steps, start_index, policy);
     }
 
-    template<typename ExecutorImage, std::size_t StepCount>
+    template<RuntimeDispatchPolicy Policy = auto_dispatch, typename ExecutorImage, std::size_t StepCount>
     static constexpr bool connect_selector(
         root_type& root,
         const std::array<descriptor_step<ExecutorImage>, StepCount>& steps,
-        std::size_t start_index
+        std::size_t start_index,
+        Policy policy = {}
     )
     {
-        return core_t::connect_selector(root, steps, start_index);
+        return core_t::template connect_selector<Policy>(root, steps, start_index, policy);
+    }
+
+    template<RuntimeDispatchPolicy Policy = auto_dispatch, typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool connect_selector(
+        root_type& root,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps,
+        std::size_t start_index,
+        Policy policy = {}
+    )
+    {
+        return core_t::template connect_selector<Policy>(root, steps, start_index, policy);
+    }
+
+    template<std::size_t FromIndex, std::size_t ToIndex, typename ExecutorImage, std::size_t StepCount>
+        requires (FromIndex < StepCount && ToIndex < StepCount)
+    static constexpr void set_next(
+        descriptor_step<ExecutorImage> (&steps)[StepCount],
+        root_type& execution_root
+    )
+    {
+        core_t::template set_next<FromIndex, ToIndex>(steps, execution_root);
+    }
+
+    template<std::size_t Index, typename ExecutorImage, std::size_t StepCount>
+        requires (Index < StepCount)
+    static constexpr void set_end(descriptor_step<ExecutorImage> (&steps)[StepCount])
+    {
+        core_t::template set_end<Index>(steps);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool set_next(
+        descriptor_step<ExecutorImage> (&steps)[StepCount],
+        std::size_t from_index,
+        std::size_t to_index,
+        root_type& execution_root
+    )
+    {
+        return core_t::set_next(steps, from_index, to_index, execution_root);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool set_end(
+        descriptor_step<ExecutorImage> (&steps)[StepCount],
+        std::size_t index
+    )
+    {
+        return core_t::set_end(steps, index);
+    }
+
+    template<std::size_t FromIndex, std::size_t ToIndex, typename ExecutorImage, std::size_t StepCount>
+        requires (FromIndex < StepCount && ToIndex < StepCount)
+    static constexpr void set_next(
+        std::array<descriptor_step<ExecutorImage>, StepCount>& steps,
+        root_type& execution_root
+    )
+    {
+        core_t::template set_next<FromIndex, ToIndex>(steps, execution_root);
+    }
+
+    template<std::size_t Index, typename ExecutorImage, std::size_t StepCount>
+        requires (Index < StepCount)
+    static constexpr void set_end(std::array<descriptor_step<ExecutorImage>, StepCount>& steps)
+    {
+        core_t::template set_end<Index>(steps);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool set_next(
+        std::array<descriptor_step<ExecutorImage>, StepCount>& steps,
+        std::size_t from_index,
+        std::size_t to_index,
+        root_type& execution_root
+    )
+    {
+        return core_t::set_next(steps, from_index, to_index, execution_root);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool set_end(
+        std::array<descriptor_step<ExecutorImage>, StepCount>& steps,
+        std::size_t index
+    )
+    {
+        return core_t::set_end(steps, index);
+    }
+
+    template<std::size_t FromIndex, std::size_t ToIndex, typename ExecutorImage, std::size_t StepCount>
+        requires (FromIndex < StepCount && ToIndex < StepCount)
+    static constexpr void set_next(
+        fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps,
+        root_type& execution_root
+    )
+    {
+        core_t::template set_next<FromIndex, ToIndex>(steps, execution_root);
+    }
+
+    template<std::size_t Index, typename ExecutorImage, std::size_t StepCount>
+        requires (Index < StepCount)
+    static constexpr void set_end(fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps)
+    {
+        core_t::template set_end<Index>(steps);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool set_next(
+        fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps,
+        std::size_t from_index,
+        std::size_t to_index,
+        root_type& execution_root
+    )
+    {
+        return core_t::set_next(steps, from_index, to_index, execution_root);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool set_end(
+        fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps,
+        std::size_t index
+    )
+    {
+        return core_t::set_end(steps, index);
     }
 
     template<typename ExecutorImage, std::size_t StepCount>
@@ -428,6 +641,79 @@ public:
     static constexpr bool validate_no_empty_loops(
         const root_type& image,
         const std::array<descriptor_step<ExecutorImage>, StepCount>& steps
+    )
+    {
+        return core_t::template validate_no_empty_loops<EntryPosition>(image, steps);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool validate(
+        const root_type& image,
+        const root_type& execution_root,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return core_t::validate(image, execution_root, steps);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool validate(
+        const root_type& root,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return core_t::validate(root, steps);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool validate_selector_preserved(
+        const root_type& image,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return core_t::validate_selector_preserved(image, steps);
+    }
+
+    template<typename EntryPosition, typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool validate_selector_preserved_from_entry(
+        const root_type& image,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return core_t::template validate_selector_preserved_from_entry<EntryPosition>(image, steps);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool all_steps_reachable(
+        const root_type& image,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return core_t::all_steps_reachable(image, steps);
+    }
+
+    template<typename EntryPosition, typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool all_dispatch_reachable(
+        const root_type& image,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return core_t::template all_dispatch_reachable<EntryPosition>(image, steps);
+    }
+
+    template<typename EntryPosition, typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool is_acyclic(
+        const root_type& image,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return core_t::template is_acyclic<EntryPosition>(image, steps);
+    }
+
+    template<typename EntryPosition, typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool validate_no_empty_loops(
+        const root_type& image,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
     )
     {
         return core_t::template validate_no_empty_loops<EntryPosition>(image, steps);
@@ -494,14 +780,15 @@ public:
         core_t::connect_selector(root, steps, start);
     }
 
-    template<typename... StepImages>
+    template<RuntimeDispatchPolicy Policy = auto_dispatch, typename... StepImages>
     static constexpr bool connect_selector(
         root_type& root,
         const descriptor_step_chain<StepImages...>& steps,
-        std::size_t start_index
+        std::size_t start_index,
+        Policy policy = {}
     )
     {
-        return core_t::connect_selector(root, steps, start_index);
+        return core_t::template connect_selector<Policy>(root, steps, start_index, policy);
     }
 
     template<std::size_t FromIndex, std::size_t ToIndex, typename... StepImages>
@@ -519,6 +806,26 @@ public:
     static constexpr void set_end(descriptor_step_chain<StepImages...>& steps)
     {
         core_t::template set_end<Index>(steps);
+    }
+
+    template<typename... StepImages>
+    static constexpr bool set_next(
+        descriptor_step_chain<StepImages...>& steps,
+        std::size_t from_index,
+        std::size_t to_index,
+        root_type& execution_root
+    )
+    {
+        return core_t::set_next(steps, from_index, to_index, execution_root);
+    }
+
+    template<typename... StepImages>
+    static constexpr bool set_end(
+        descriptor_step_chain<StepImages...>& steps,
+        std::size_t index
+    )
+    {
+        return core_t::set_end(steps, index);
     }
 
     template<typename... StepImages>
@@ -595,9 +902,14 @@ public:
     }
 };
 
+} // namespace gpdma
+
+namespace gpdma::check
+{
+
 template<typename DispatchLayout, typename ROOT, typename ExecutorImage, std::size_t StepCount>
     requires detail::DispatchLayoutType<DispatchLayout>
-constexpr bool validate_dispatch(
+constexpr bool links(
     const ROOT& image,
     const ROOT& execution_root,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
@@ -608,7 +920,7 @@ constexpr bool validate_dispatch(
 
 template<typename DispatchLayout, typename ROOT, typename ExecutorImage, std::size_t StepCount>
     requires detail::DispatchLayoutType<DispatchLayout>
-constexpr bool validate_dispatch(
+constexpr bool links(
     const ROOT& root,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
@@ -624,7 +936,7 @@ template<
     std::size_t StepCount
 >
     requires (NodePosition<SelectorPosition> && NodePosition<ExecutorPosition>)
-constexpr bool validate_dispatch(
+constexpr bool links(
     const ROOT& image,
     const ROOT& execution_root,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
@@ -645,7 +957,7 @@ template<
     std::size_t StepCount
 >
     requires (NodePosition<SelectorPosition> && NodePosition<ExecutorPosition>)
-constexpr bool validate_dispatch(
+constexpr bool links(
     const ROOT& root,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
@@ -661,7 +973,7 @@ constexpr bool validate_dispatch(
 // Selector用のCTR1/CTR2条件が壊されないことを検証する。
 template<typename DispatchLayout, typename ROOT, typename ExecutorImage, std::size_t StepCount>
     requires detail::DispatchLayoutType<DispatchLayout>
-constexpr bool validate_selector_preserved(
+constexpr bool selector_preserved(
     const ROOT& image,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
@@ -677,7 +989,7 @@ template<
     std::size_t StepCount
 >
     requires (NodePosition<EntryPosition> && detail::DispatchLayoutType<DispatchLayout>)
-constexpr bool validate_selector_preserved(
+constexpr bool selector_preserved(
     const ROOT& image,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
@@ -696,7 +1008,7 @@ template<
     std::size_t StepCount
 >
     requires (NodePosition<SelectorPosition> && NodePosition<ExecutorPosition>)
-constexpr bool validate_selector_preserved(
+constexpr bool selector_preserved(
     const ROOT& image,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
@@ -721,7 +1033,7 @@ template<
         NodePosition<SelectorPosition> &&
         NodePosition<ExecutorPosition>
     )
-constexpr bool validate_selector_preserved(
+constexpr bool selector_preserved(
     const ROOT& image,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
@@ -736,7 +1048,7 @@ constexpr bool validate_selector_preserved(
 // Descriptorステップの未使用検出および動的分岐込みの全ノード到達性検査
 template<typename DispatchLayout, typename ROOT, typename ExecutorImage, std::size_t StepCount>
     requires detail::DispatchLayoutType<DispatchLayout>
-constexpr bool all_steps_reachable(
+constexpr bool steps_reachable(
     const ROOT& image,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
@@ -752,7 +1064,7 @@ template<
     std::size_t StepCount
 >
     requires (NodePosition<SelectorPosition> && NodePosition<ExecutorPosition>)
-constexpr bool all_steps_reachable(
+constexpr bool steps_reachable(
     const ROOT& image,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
@@ -772,7 +1084,7 @@ template<
     std::size_t StepCount
 >
     requires (NodePosition<EntryPosition> && detail::DispatchLayoutType<DispatchLayout>)
-constexpr bool all_dispatch_reachable(
+constexpr bool all_reachable(
     const ROOT& image,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
@@ -793,7 +1105,7 @@ template<
         NodePosition<SelectorPosition> &&
         NodePosition<ExecutorPosition>
     )
-constexpr bool all_dispatch_reachable(
+constexpr bool all_reachable(
     const ROOT& image,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
@@ -813,7 +1125,7 @@ template<
     std::size_t StepCount
 >
     requires (NodePosition<EntryPosition> && detail::DispatchLayoutType<DispatchLayout>)
-constexpr bool is_acyclic(
+constexpr bool acyclic(
     const ROOT& image,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
@@ -834,7 +1146,7 @@ template<
         NodePosition<SelectorPosition> &&
         NodePosition<ExecutorPosition>
     )
-constexpr bool is_acyclic(
+constexpr bool acyclic(
     const ROOT& image,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
@@ -854,7 +1166,7 @@ template<
     std::size_t StepCount
 >
     requires (NodePosition<EntryPosition> && detail::DispatchLayoutType<DispatchLayout>)
-constexpr bool validate_no_empty_loops(
+constexpr bool no_empty_loops(
     const ROOT& image,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
@@ -875,7 +1187,7 @@ template<
         NodePosition<SelectorPosition> &&
         NodePosition<ExecutorPosition>
     )
-constexpr bool validate_no_empty_loops(
+constexpr bool no_empty_loops(
     const ROOT& image,
     const descriptor_step<ExecutorImage> (&steps)[StepCount]
 )
@@ -893,7 +1205,7 @@ constexpr bool validate_no_empty_loops(
 
 template<typename DispatchLayout, typename ROOT, typename Steps>
     requires (detail::DispatchLayoutType<DispatchLayout> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool validate_dispatch(
+constexpr bool links(
     const ROOT& image,
     const ROOT& execution_root,
     const Steps& steps
@@ -904,7 +1216,7 @@ constexpr bool validate_dispatch(
 
 template<typename DispatchLayout, typename ROOT, typename Steps>
     requires (detail::DispatchLayoutType<DispatchLayout> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool validate_dispatch(
+constexpr bool links(
     const ROOT& root,
     const Steps& steps
 )
@@ -914,7 +1226,7 @@ constexpr bool validate_dispatch(
 
 template<typename SelectorPosition, typename ExecutorPosition, typename ROOT, typename Steps>
     requires (NodePosition<SelectorPosition> && NodePosition<ExecutorPosition> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool validate_dispatch(
+constexpr bool links(
     const ROOT& image,
     const ROOT& execution_root,
     const Steps& steps
@@ -929,7 +1241,7 @@ constexpr bool validate_dispatch(
 
 template<typename SelectorPosition, typename ExecutorPosition, typename ROOT, typename Steps>
     requires (NodePosition<SelectorPosition> && NodePosition<ExecutorPosition> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool validate_dispatch(
+constexpr bool links(
     const ROOT& root,
     const Steps& steps
 )
@@ -943,7 +1255,7 @@ constexpr bool validate_dispatch(
 
 template<typename DispatchLayout, typename ROOT, typename Steps>
     requires (detail::DispatchLayoutType<DispatchLayout> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool validate_selector_preserved(
+constexpr bool selector_preserved(
     const ROOT& image,
     const Steps& steps
 )
@@ -953,7 +1265,7 @@ constexpr bool validate_selector_preserved(
 
 template<typename EntryPosition, typename DispatchLayout, typename ROOT, typename Steps>
     requires (NodePosition<EntryPosition> && detail::DispatchLayoutType<DispatchLayout> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool validate_selector_preserved(
+constexpr bool selector_preserved(
     const ROOT& image,
     const Steps& steps
 )
@@ -963,7 +1275,7 @@ constexpr bool validate_selector_preserved(
 
 template<typename SelectorPosition, typename ExecutorPosition, typename ROOT, typename Steps>
     requires (NodePosition<SelectorPosition> && NodePosition<ExecutorPosition> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool validate_selector_preserved(
+constexpr bool selector_preserved(
     const ROOT& image,
     const Steps& steps
 )
@@ -977,7 +1289,7 @@ constexpr bool validate_selector_preserved(
 
 template<typename EntryPosition, typename SelectorPosition, typename ExecutorPosition, typename ROOT, typename Steps>
     requires (NodePosition<EntryPosition> && NodePosition<SelectorPosition> && NodePosition<ExecutorPosition> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool validate_selector_preserved(
+constexpr bool selector_preserved(
     const ROOT& image,
     const Steps& steps
 )
@@ -991,7 +1303,7 @@ constexpr bool validate_selector_preserved(
 
 template<typename DispatchLayout, typename ROOT, typename Steps>
     requires (detail::DispatchLayoutType<DispatchLayout> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool all_steps_reachable(
+constexpr bool steps_reachable(
     const ROOT& image,
     const Steps& steps
 )
@@ -1001,7 +1313,7 @@ constexpr bool all_steps_reachable(
 
 template<typename SelectorPosition, typename ExecutorPosition, typename ROOT, typename Steps>
     requires (NodePosition<SelectorPosition> && NodePosition<ExecutorPosition> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool all_steps_reachable(
+constexpr bool steps_reachable(
     const ROOT& image,
     const Steps& steps
 )
@@ -1015,7 +1327,7 @@ constexpr bool all_steps_reachable(
 
 template<typename EntryPosition, typename DispatchLayout, typename ROOT, typename Steps>
     requires (NodePosition<EntryPosition> && detail::DispatchLayoutType<DispatchLayout> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool all_dispatch_reachable(
+constexpr bool all_reachable(
     const ROOT& image,
     const Steps& steps
 )
@@ -1025,7 +1337,7 @@ constexpr bool all_dispatch_reachable(
 
 template<typename EntryPosition, typename SelectorPosition, typename ExecutorPosition, typename ROOT, typename Steps>
     requires (NodePosition<EntryPosition> && NodePosition<SelectorPosition> && NodePosition<ExecutorPosition> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool all_dispatch_reachable(
+constexpr bool all_reachable(
     const ROOT& image,
     const Steps& steps
 )
@@ -1039,7 +1351,7 @@ constexpr bool all_dispatch_reachable(
 
 template<typename EntryPosition, typename DispatchLayout, typename ROOT, typename Steps>
     requires (NodePosition<EntryPosition> && detail::DispatchLayoutType<DispatchLayout> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool is_acyclic(
+constexpr bool acyclic(
     const ROOT& image,
     const Steps& steps
 )
@@ -1049,7 +1361,7 @@ constexpr bool is_acyclic(
 
 template<typename EntryPosition, typename SelectorPosition, typename ExecutorPosition, typename ROOT, typename Steps>
     requires (NodePosition<EntryPosition> && NodePosition<SelectorPosition> && NodePosition<ExecutorPosition> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool is_acyclic(
+constexpr bool acyclic(
     const ROOT& image,
     const Steps& steps
 )
@@ -1063,7 +1375,7 @@ constexpr bool is_acyclic(
 
 template<typename EntryPosition, typename DispatchLayout, typename ROOT, typename Steps>
     requires (NodePosition<EntryPosition> && detail::DispatchLayoutType<DispatchLayout> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool validate_no_empty_loops(
+constexpr bool no_empty_loops(
     const ROOT& image,
     const Steps& steps
 )
@@ -1073,7 +1385,7 @@ constexpr bool validate_no_empty_loops(
 
 template<typename EntryPosition, typename SelectorPosition, typename ExecutorPosition, typename ROOT, typename Steps>
     requires (NodePosition<EntryPosition> && NodePosition<SelectorPosition> && NodePosition<ExecutorPosition> && detail::is_descriptor_steps_v<Steps> && !std::is_array_v<Steps>)
-constexpr bool validate_no_empty_loops(
+constexpr bool no_empty_loops(
     const ROOT& image,
     const Steps& steps
 )
@@ -1087,40 +1399,41 @@ constexpr bool validate_no_empty_loops(
 
 template<typename EntryPosition, typename DispatchLayout, typename ROOT, typename Steps>
     requires (NodePosition<EntryPosition> && detail::DispatchLayoutType<DispatchLayout> && detail::is_descriptor_steps_v<Steps>)
-constexpr bool validate_dispatcher(
+constexpr bool dispatcher(
     const ROOT& image,
     const ROOT& execution_root,
     const Steps& steps
 )
 {
     return
-        validate_dispatch<DispatchLayout>(image, execution_root, steps) &&
-        validate_node_settings(image) &&
-        validate_step_settings(steps) &&
-        validate_selector_preserved<EntryPosition, DispatchLayout>(image, steps) &&
-        validate_no_empty_loops<EntryPosition, DispatchLayout>(image, steps) &&
-        all_dispatch_reachable<EntryPosition, DispatchLayout>(image, steps);
+        links<DispatchLayout>(image, execution_root, steps) &&
+        settings(image) &&
+        entry_init<EntryPosition>(image) &&
+        settings(steps) &&
+        selector_preserved<EntryPosition, DispatchLayout>(image, steps) &&
+        no_empty_loops<EntryPosition, DispatchLayout>(image, steps) &&
+        all_reachable<EntryPosition, DispatchLayout>(image, steps);
 }
 
 template<typename EntryPosition, typename DispatchLayout, typename ROOT, typename Steps>
     requires (NodePosition<EntryPosition> && detail::DispatchLayoutType<DispatchLayout> && detail::is_descriptor_steps_v<Steps>)
-constexpr bool validate_dispatcher(
+constexpr bool dispatcher(
     const ROOT& root,
     const Steps& steps
 )
 {
-    return validate_dispatcher<EntryPosition, DispatchLayout>(root, root, steps);
+    return dispatcher<EntryPosition, DispatchLayout>(root, root, steps);
 }
 
 template<typename EntryPosition, typename SelectorPosition, typename ExecutorPosition, typename ROOT, typename Steps>
     requires (NodePosition<EntryPosition> && NodePosition<SelectorPosition> && NodePosition<ExecutorPosition> && detail::is_descriptor_steps_v<Steps>)
-constexpr bool validate_dispatcher(
+constexpr bool dispatcher(
     const ROOT& image,
     const ROOT& execution_root,
     const Steps& steps
 )
 {
-    return validate_dispatcher<
+    return dispatcher<
         EntryPosition,
         descriptor_dispatch_layout<SelectorPosition, ExecutorPosition, std::remove_cvref_t<ROOT>>
     >(image, execution_root, steps);
@@ -1128,12 +1441,12 @@ constexpr bool validate_dispatcher(
 
 template<typename EntryPosition, typename SelectorPosition, typename ExecutorPosition, typename ROOT, typename Steps>
     requires (NodePosition<EntryPosition> && NodePosition<SelectorPosition> && NodePosition<ExecutorPosition> && detail::is_descriptor_steps_v<Steps>)
-constexpr bool validate_dispatcher(
+constexpr bool dispatcher(
     const ROOT& root,
     const Steps& steps
 )
 {
-    return validate_dispatcher<EntryPosition, SelectorPosition, ExecutorPosition>(root, root, steps);
+    return dispatcher<EntryPosition, SelectorPosition, ExecutorPosition>(root, root, steps);
 }
 
-} // namespace gpdma
+} // namespace gpdma::check

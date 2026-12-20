@@ -18,7 +18,7 @@ struct is_lli_list : std::false_type
 };
 
 template<typename GroupTag, typename ListTag, typename Chain, bool ExplicitEnd>
-struct is_lli_list<lli_list<GroupTag, ListTag, Chain, ExplicitEnd>>
+struct is_lli_list<list<GroupTag, ListTag, Chain, ExplicitEnd>>
     : std::true_type
 {
 };
@@ -33,7 +33,7 @@ struct is_lli_node : std::false_type
 };
 
 template<LLIType... Ts>
-struct is_lli_node<LLI_Node<Ts...>> : std::true_type
+struct is_lli_node<chain<Ts...>> : std::true_type
 {
 };
 
@@ -48,7 +48,7 @@ struct is_mutable_lli_group : std::false_type
 
 template<WiringRule... RULES, typename HEAD, typename... TAIL>
     requires (is_lli_list_v<HEAD> && (is_lli_list_v<TAIL> && ...))
-struct is_mutable_lli_group<lli_group<wiring_rules<RULES...>, HEAD, TAIL...>>
+struct is_mutable_lli_group<group<wiring_rules<RULES...>, HEAD, TAIL...>>
     : std::true_type
 {
 };
@@ -64,7 +64,7 @@ struct is_finalized_lli_group_impl : std::false_type
 
 template<typename HEAD, typename... TAIL>
     requires (is_lli_list_v<HEAD> && (is_lli_list_v<TAIL> && ...))
-struct is_finalized_lli_group_impl<finalized_lli_group<HEAD, TAIL...>> : std::true_type
+struct is_finalized_lli_group_impl<finalized_group<HEAD, TAIL...>> : std::true_type
 {
 };
 
@@ -88,7 +88,7 @@ template<
 struct group_list_index_impl<
     GroupTag,
     ListTag,
-    lli_group<wiring_rules<RULES...>, HEAD, TAIL...>
+    group<wiring_rules<RULES...>, HEAD, TAIL...>
 >
 {
 private:
@@ -110,14 +110,14 @@ public:
                 group_list_index_impl<
                     GroupTag,
                     ListTag,
-                    lli_group<wiring_rules<>, TAIL...>
+                    group<wiring_rules<>, TAIL...>
                 >::value;
         }
     }();
 };
 
 template<typename GroupTag, typename ListTag, WiringRule... RULES>
-struct group_list_index_impl<GroupTag, ListTag, lli_group<wiring_rules<RULES...>>>
+struct group_list_index_impl<GroupTag, ListTag, group<wiring_rules<RULES...>>>
 {
     static constexpr std::size_t value = 0;
 };
@@ -126,8 +126,8 @@ template<typename GroupTag, typename ListTag, typename... LISTS>
 struct group_list_index_impl<
     GroupTag,
     ListTag,
-    finalized_lli_group<LISTS...>
-> : group_list_index_impl<GroupTag, ListTag, lli_group<wiring_rules<>, LISTS...>>
+    finalized_group<LISTS...>
+> : group_list_index_impl<GroupTag, ListTag, group<wiring_rules<>, LISTS...>>
 {
 };
 
@@ -254,7 +254,7 @@ struct is_fallback_error_list : std::false_type
 
 template<typename Chain, bool ExplicitEnd>
 struct is_fallback_error_list<
-    lli_list<fallback_group_tag, fallback_list_tag, Chain, ExplicitEnd>
+    list<fallback_group_tag, fallback_list_tag, Chain, ExplicitEnd>
 > : std::true_type
 {
 };
@@ -265,7 +265,7 @@ inline constexpr bool is_fallback_error_list_v =
 
 consteval auto fallback_lli_list()
 {
-    return lli_list<fallback_group_tag, fallback_list_tag, LLI_Node<LLI__t>>{};
+    return list<fallback_group_tag, fallback_list_tag, chain<LLI__t>>{};
 }
 
 template<typename T>
@@ -275,14 +275,14 @@ struct is_fallback_error_group : std::false_type
 
 template<WiringRule... RULES, typename Chain, bool ExplicitEnd>
 struct is_fallback_error_group<
-    lli_group<wiring_rules<RULES...>, lli_list<fallback_group_tag, fallback_list_tag, Chain, ExplicitEnd>>
+    group<wiring_rules<RULES...>, list<fallback_group_tag, fallback_list_tag, Chain, ExplicitEnd>>
 > : std::true_type
 {
 };
 
 template<typename Chain, bool ExplicitEnd>
 struct is_fallback_error_group<
-    finalized_lli_group<lli_list<fallback_group_tag, fallback_list_tag, Chain, ExplicitEnd>>
+    finalized_group<list<fallback_group_tag, fallback_list_tag, Chain, ExplicitEnd>>
 > : std::true_type
 {
 };
@@ -297,16 +297,16 @@ inline constexpr bool is_fallback_error_v =
 
 consteval auto fallback_mutable_group()
 {
-    return lli_group<
+    return group<
         wiring_rules<>,
-        lli_list<fallback_group_tag, fallback_list_tag, LLI_Node<LLI__t>>
+        list<fallback_group_tag, fallback_list_tag, chain<LLI__t>>
     >{};
 }
 
 consteval auto fallback_finalized_group()
 {
-    return finalized_lli_group<
-        lli_list<fallback_group_tag, fallback_list_tag, LLI_Node<LLI__t>>
+    return finalized_group<
+        list<fallback_group_tag, fallback_list_tag, chain<LLI__t>>
     >{};
 }
 
@@ -328,7 +328,7 @@ template<typename List>
 struct list_shape_from_list;
 
 template<typename GroupTag, typename ListTag, typename Chain, bool ExplicitEnd>
-struct list_shape_from_list<lli_list<GroupTag, ListTag, Chain, ExplicitEnd>>
+struct list_shape_from_list<list<GroupTag, ListTag, Chain, ExplicitEnd>>
 {
     using type = list_shape<GroupTag, ListTag, node_traits<Chain>::size>;
 };
@@ -368,13 +368,13 @@ struct item_list_shapes
 };
 
 template<typename GroupTag, typename ListTag, typename Chain, bool ExplicitEnd>
-struct item_list_shapes<lli_list<GroupTag, ListTag, Chain, ExplicitEnd>>
+struct item_list_shapes<list<GroupTag, ListTag, Chain, ExplicitEnd>>
 {
-    using type = list_shape_pack<list_shape_from_list_t<lli_list<GroupTag, ListTag, Chain, ExplicitEnd>>>;
+    using type = list_shape_pack<list_shape_from_list_t<list<GroupTag, ListTag, Chain, ExplicitEnd>>>;
 };
 
 template<WiringRule... RULES, typename... LISTS>
-struct item_list_shapes<lli_group<wiring_rules<RULES...>, LISTS...>>
+struct item_list_shapes<group<wiring_rules<RULES...>, LISTS...>>
 {
     using type = list_shape_pack<list_shape_from_list_t<LISTS>...>;
 };
@@ -389,13 +389,13 @@ struct collect_list_shapes
 };
 
 template<WiringRule... RULES, typename... LISTS>
-struct collect_list_shapes<lli_group<wiring_rules<RULES...>, LISTS...>>
+struct collect_list_shapes<group<wiring_rules<RULES...>, LISTS...>>
 {
     using type = list_shape_pack<list_shape_from_list_t<LISTS>...>;
 };
 
 template<typename... LISTS>
-struct collect_list_shapes<finalized_lli_group<LISTS...>>
+struct collect_list_shapes<finalized_group<LISTS...>>
 {
     using type = list_shape_pack<list_shape_from_list_t<LISTS>...>;
 };
@@ -550,156 +550,6 @@ using root_position_error_t = std::conditional_t<
     >
 >;
 
-template<
-    std::size_t ChainIndex,
-    std::size_t NodeIndex,
-    WiringRule... RULES,
-    typename... CHAINS
->
-constexpr bool cllr_target_exists(
-    const lli_group<wiring_rules<RULES...>, CHAINS...>& root,
-    uint32_t cllr
-)
-{
-    using root_t = lli_group<wiring_rules<RULES...>, CHAINS...>;
-    using chain_t =
-        typename group_chain_type<ChainIndex, root_t>::type;
-    using node_t =
-        typename chain_node_type<NodeIndex, chain_t>::type;
-    using lli_t = typename node_traits<node_t>::current_type;
-
-    constexpr std::size_t target_offset =
-        group_chain_offset<ChainIndex, root_t>() +
-        chain_node_offset<NodeIndex, chain_t>();
-
-    if constexpr (
-        target_offset <= 0xFFFCU &&
-        (target_offset & 0x3U) == 0
-    )
-    {
-        if (cllr == start_cllr<lli_t>(
-                static_cast<uint32_t>(target_offset)
-            ))
-        {
-            return true;
-        }
-    }
-
-    if constexpr (NodeIndex + 1 < node_traits<chain_t>::size)
-    {
-        return cllr_target_exists<ChainIndex, NodeIndex + 1>(root, cllr);
-    }
-    else if constexpr (ChainIndex + 1 < sizeof...(CHAINS))
-    {
-        return cllr_target_exists<ChainIndex + 1, 0>(root, cllr);
-    }
-    else
-    {
-        return false;
-    }
-}
-
-template<WiringRule... RULES, typename... CHAINS>
-constexpr bool valid_cllr_target(
-    const lli_group<wiring_rules<RULES...>, CHAINS...>& root,
-    uint32_t cllr
-)
-{
-    if (cllr == 0)
-    {
-        return true;
-    }
-
-    const uint32_t target_offset = cllr & 0xFFFCU;
-    return
-        (cllr & 0x3U) == 0 &&
-        target_offset < sizeof(root) &&
-        cllr_target_exists<0, 0>(root, cllr);
-}
-
-template<
-    std::size_t ChainIndex,
-    std::size_t NodeIndex,
-    WiringRule... RULES,
-    typename... CHAINS
->
-constexpr bool chain_targets_valid(
-    const lli_group<wiring_rules<RULES...>, CHAINS...>& root
-)
-{
-    using root_t = lli_group<wiring_rules<RULES...>, CHAINS...>;
-    using chain_t =
-        typename group_chain_type<ChainIndex, root_t>::type;
-
-    constexpr std::size_t node_offset =
-        group_chain_offset<ChainIndex, root_t>() +
-        chain_node_offset<NodeIndex, chain_t>();
-    const auto& node =
-        chain_node_at<NodeIndex>(
-            group_chain_at<ChainIndex>(root)
-        );
-
-    if constexpr (
-        node_offset > 0xFFFCU ||
-        (node_offset & 0x3U) != 0
-    )
-    {
-        return false;
-    }
-    else if (!valid_cllr_target(root, node.current.CLLR))
-    {
-        return false;
-    }
-    else if constexpr (NodeIndex + 1 < node_traits<chain_t>::size)
-    {
-        return chain_targets_valid<ChainIndex, NodeIndex + 1>(root);
-    }
-    else if constexpr (ChainIndex + 1 < sizeof...(CHAINS))
-    {
-        return chain_targets_valid<ChainIndex + 1, 0>(root);
-    }
-    else
-    {
-        return true;
-    }
-}
-
-template<typename ROOT>
-constexpr bool validate_root_impl(
-    const ROOT& root
-)
-{
-    using root_t = std::remove_cvref_t<ROOT>;
-    if constexpr (is_fallback_error_v<root_t>)
-    {
-        return true;
-    }
-    else
-    {
-        using err_t = root_error_t<root_t>;
-        (void)sizeof(trigger_diagnostic<err_t, dependent_true_v<ROOT>>);
-        if constexpr (!std::is_void_v<err_t>)
-        {
-            return true;
-        }
-        else if constexpr (
-            !std::is_standard_layout_v<root_t> ||
-            sizeof(root_t) > 0x10000U
-        )
-        {
-            return false;
-        }
-        else if constexpr (is_finalized_lli_group_impl_v<root_t>)
-        {
-            return chain_targets_valid<0, 0>(root.root);
-        }
-        else
-        {
-            return chain_targets_valid<0, 0>(root);
-        }
-    }
-}
-
 struct lli_node_summary
 {
     uint32_t offset = 0;
@@ -754,56 +604,87 @@ consteval std::size_t root_flat_node_index()
         pos_t::node_index;
 }
 
-template<
-    std::size_t ChainIndex,
-    std::size_t NodeIndex,
-    std::size_t FlatIndex,
-    std::size_t TotalNodes,
-    WiringRule... RULES,
-    typename... CHAINS
->
-constexpr void collect_root_node_summaries(
-    const lli_group<wiring_rules<RULES...>, CHAINS...>& root,
+template<typename NODE, std::size_t TotalNodes>
+constexpr void collect_chain_node_summaries(
+    const NODE& node,
+    std::size_t base_offset,
+    std::size_t base_flat_index,
     std::array<lli_node_summary, TotalNodes>& out
 )
 {
-    using root_t = lli_group<wiring_rules<RULES...>, CHAINS...>;
-    using chain_t = typename group_chain_type<ChainIndex, root_t>::type;
-    using node_t = typename chain_node_type<NodeIndex, chain_t>::type;
-    using lli_t = typename node_traits<node_t>::current_type;
-
-    constexpr std::size_t offset =
-        group_chain_offset<ChainIndex, root_t>() +
-        chain_node_offset<NodeIndex, chain_t>();
-
-    const auto& cur =
-        chain_node_at<NodeIndex>(group_chain_at<ChainIndex>(root)).current;
-
-    lli_node_summary item{};
-    item.offset = static_cast<uint32_t>(offset);
-    item.expected_cllr =
-        (offset <= 0xFFFCU && (offset & 0x3U) == 0)
-            ? start_cllr<lli_t>(static_cast<uint32_t>(offset))
-            : 0xFFFF'FFFFUL;
-    item.cllr = cur.CLLR;
-    item.reg_mask = lli_register_mask<lli_t>();
-    item.has_ctr1_reg = has_ctr1<lli_t>::value;
-    item.has_ctr2_reg = has_ctr2<lli_t>::value;
-    item.has_cbr1_reg = has_cbr1<lli_t>::value;
-    if constexpr (has_ctr1<lli_t>::value) item.ctr1_val = cur.CTR1;
-    if constexpr (has_ctr2<lli_t>::value) item.ctr2_val = cur.CTR2;
-    if constexpr (has_cbr1<lli_t>::value) item.cbr1_val = cur.CBR1;
-
-    out[FlatIndex] = item;
-
-    if constexpr (NodeIndex + 1 < node_traits<chain_t>::size)
+    if constexpr (node_traits<NODE>::last)
     {
-        collect_root_node_summaries<ChainIndex, NodeIndex + 1, FlatIndex + 1>(root, out);
+        using lli_t = typename node_traits<NODE>::current_type;
+        const std::size_t offset = base_offset + offsetof(NODE, current);
+        const auto& cur = node.current;
+
+        lli_node_summary item{};
+        item.offset = static_cast<uint32_t>(offset);
+        item.expected_cllr =
+            (offset <= 0xFFFCU && (offset & 0x3U) == 0)
+                ? start_cllr<lli_t>(static_cast<uint32_t>(offset))
+                : 0xFFFF'FFFFUL;
+        item.cllr = cur.CLLR;
+        item.reg_mask = lli_register_mask<lli_t>();
+        item.has_ctr1_reg = has_ctr1<lli_t>::value;
+        item.has_ctr2_reg = has_ctr2<lli_t>::value;
+        item.has_cbr1_reg = has_cbr1<lli_t>::value;
+        if constexpr (has_ctr1<lli_t>::value) item.ctr1_val = cur.CTR1;
+        if constexpr (has_ctr2<lli_t>::value) item.ctr2_val = cur.CTR2;
+        if constexpr (has_cbr1<lli_t>::value) item.cbr1_val = cur.CBR1;
+
+        out[base_flat_index] = item;
     }
-    else if constexpr (ChainIndex + 1 < sizeof...(CHAINS))
+    else
     {
-        collect_root_node_summaries<ChainIndex + 1, 0, FlatIndex + 1>(root, out);
+        collect_chain_node_summaries(
+            node.left,
+            base_offset + offsetof(NODE, left),
+            base_flat_index,
+            out
+        );
+        collect_chain_node_summaries(
+            node.right,
+            base_offset + offsetof(NODE, right),
+            base_flat_index + NODE::left_count,
+            out
+        );
     }
+}
+
+template<WiringRule... RULES, std::size_t TotalNodes>
+constexpr void collect_group_node_summaries(
+    const group<wiring_rules<RULES...>>&,
+    std::size_t,
+    std::size_t,
+    std::array<lli_node_summary, TotalNodes>&
+)
+{
+}
+
+template<WiringRule... RULES, typename HEAD, typename... TAIL, std::size_t TotalNodes>
+constexpr void collect_group_node_summaries(
+    const group<wiring_rules<RULES...>, HEAD, TAIL...>& grp,
+    std::size_t base_offset,
+    std::size_t base_flat_index,
+    std::array<lli_node_summary, TotalNodes>& out
+)
+{
+    using group_t = group<wiring_rules<RULES...>, HEAD, TAIL...>;
+    using chain_t = typename list_traits<HEAD>::chain_type;
+
+    collect_chain_node_summaries(
+        grp.head.chain,
+        base_offset + offsetof(group_t, head) + offsetof(HEAD, chain),
+        base_flat_index,
+        out
+    );
+    collect_group_node_summaries(
+        grp.tail,
+        base_offset + offsetof(group_t, tail),
+        base_flat_index + node_traits<chain_t>::size,
+        out
+    );
 }
 
 template<std::size_t TotalNodes>
@@ -822,14 +703,42 @@ constexpr int32_t resolve_cllr_node_index(
     {
         return -2;
     }
-    for (std::size_t i = 0; i < TotalNodes; ++i)
+    std::size_t lo = 0;
+    std::size_t hi = TotalNodes;
+    while (lo < hi)
     {
-        if (nodes[i].offset == target_offset && nodes[i].expected_cllr == cllr)
+        const std::size_t mid = lo + (hi - lo) / 2;
+        if (nodes[mid].offset < target_offset)
         {
-            return static_cast<int32_t>(i);
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
         }
     }
+    if (lo < TotalNodes && nodes[lo].offset == target_offset && nodes[lo].expected_cllr == cllr)
+    {
+        return static_cast<int32_t>(lo);
+    }
     return -2;
+}
+
+template<std::size_t TotalNodes>
+constexpr bool node_summaries_links_valid(
+    const std::array<lli_node_summary, TotalNodes>& nodes
+)
+{
+    for (std::size_t i = 0; i < TotalNodes; ++i)
+    {
+        if (nodes[i].offset > 0xFFFCU ||
+            (nodes[i].offset & 0x3U) != 0 ||
+            nodes[i].next_index == -2)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 template<typename ROOT>
@@ -842,11 +751,11 @@ constexpr auto summarize_root_nodes(const ROOT& root)
 
     if constexpr (is_finalized_lli_group_impl_v<root_t>)
     {
-        collect_root_node_summaries<0, 0, 0>(root.root, summaries);
+        collect_group_node_summaries(root.root, 0, 0, summaries);
     }
     else
     {
-        collect_root_node_summaries<0, 0, 0>(root, summaries);
+        collect_group_node_summaries(root, 0, 0, summaries);
     }
 
     for (std::size_t i = 0; i < total; ++i)
@@ -859,6 +768,53 @@ constexpr auto summarize_root_nodes(const ROOT& root)
     }
 
     return summaries;
+}
+
+template<WiringRule... RULES, typename... CHAINS>
+constexpr bool valid_cllr_target(
+    const group<wiring_rules<RULES...>, CHAINS...>& root,
+    uint32_t cllr
+)
+{
+    if (cllr == 0)
+    {
+        return true;
+    }
+    const auto nodes = summarize_root_nodes(root);
+    return resolve_cllr_node_index(nodes, static_cast<uint32_t>(sizeof(root)), cllr) >= 0;
+}
+
+template<typename ROOT>
+constexpr bool validate_root_impl(
+    const ROOT& root
+)
+{
+    using root_t = std::remove_cvref_t<ROOT>;
+    if constexpr (is_fallback_error_v<root_t>)
+    {
+        return true;
+    }
+    else
+    {
+        using err_t = root_error_t<root_t>;
+        (void)sizeof(trigger_diagnostic<err_t, dependent_true_v<ROOT>>);
+        if constexpr (!std::is_void_v<err_t>)
+        {
+            return true;
+        }
+        else if constexpr (
+            !std::is_standard_layout_v<root_t> ||
+            sizeof(root_t) > 0x10000U
+        )
+        {
+            return false;
+        }
+        else
+        {
+            const auto nodes = summarize_root_nodes(root);
+            return node_summaries_links_valid(nodes);
+        }
+    }
 }
 
 template<typename T>

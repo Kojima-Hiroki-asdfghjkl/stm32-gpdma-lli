@@ -13,27 +13,27 @@ namespace gpdma
 {
 
 template<typename T>
-struct is_finalized_lli_group : std::false_type
+struct is_finalized_group : std::false_type
 {
 };
 
 template<typename HEAD, typename... TAIL>
     requires (detail::is_lli_list_v<HEAD> && (detail::is_lli_list_v<TAIL> && ...))
-struct is_finalized_lli_group<finalized_lli_group<HEAD, TAIL...>> : std::true_type
+struct is_finalized_group<finalized_group<HEAD, TAIL...>> : std::true_type
 {
 };
 
 template<typename T>
-inline constexpr bool is_finalized_lli_group_v =
-    is_finalized_lli_group<std::remove_cvref_t<T>>::value;
+inline constexpr bool is_finalized_group_v =
+    is_finalized_group<std::remove_cvref_t<T>>::value;
 
 template<typename T>
-concept MutableLliGroup =
+concept MutableGroup =
     detail::is_mutable_lli_group_v<T>;
 
 template<typename T>
-concept FinalizedLliGroup =
-    is_finalized_lli_group_v<T>;
+concept FinalizedGroup =
+    is_finalized_group_v<T>;
 
 template<typename T>
 concept GroupBuildItem =
@@ -103,7 +103,7 @@ consteval auto make_list(Chain chain)
     }
     else
     {
-        return lli_list<GroupTag, ListTag, chain_t>{chain};
+        return list<GroupTag, ListTag, chain_t>{chain};
     }
 }
 
@@ -130,10 +130,10 @@ template<
     bool ExplicitEnd
 >
 consteval auto end_list(
-    const lli_list<GroupTag, ListTag, Chain, ExplicitEnd>& list
+    const list<GroupTag, ListTag, Chain, ExplicitEnd>& value
 )
 {
-    return lli_list<GroupTag, ListTag, Chain, true>{list.chain};
+    return list<GroupTag, ListTag, Chain, true>{value.chain};
 }
 
 // ROOT内のチェーン先頭LLIのオフセットを型から求める。
@@ -286,7 +286,7 @@ consteval auto instantiate(
     else
     {
         using inst_err_t = std::conditional_t<
-            is_finalized_lli_group_v<group_t>,
+            is_finalized_group_v<group_t>,
             detail::finalized_group_immutable_error<>,
             std::conditional_t<
                 !detail::is_mutable_lli_group_v<group_t>,
@@ -327,7 +327,7 @@ consteval auto instantiate(
 
 // List、未finalize Group、および配線ルールを統合して一つのGroupにする。
 template<typename... ITEMS>
-consteval auto make_lli_group(const ITEMS&... items)
+consteval auto make_group(const ITEMS&... items)
 {
     if constexpr ((detail::is_fallback_error_v<ITEMS> || ...))
     {
@@ -397,7 +397,7 @@ consteval auto make_lli_group(const ITEMS&... items)
 // 妥当性確認済みのROOTへ型を変え、配線ルール型を外してdescriptor/DMA APIへ渡せる状態にする。
 template<typename GROUP>
 [[nodiscard]]
-consteval auto finalize_lli_group(
+consteval auto finalize_group(
     const GROUP& root
 )
 {
@@ -409,7 +409,7 @@ consteval auto finalize_lli_group(
     else
     {
         using fin_err_t = std::conditional_t<
-            is_finalized_lli_group_v<group_t>,
+            is_finalized_group_v<group_t>,
             detail::finalized_group_immutable_error<>,
             std::conditional_t<
                 !detail::is_mutable_lli_group_v<group_t>,
@@ -427,52 +427,6 @@ consteval auto finalize_lli_group(
         else
         {
             return detail::finalize_validated_mutable_group(root);
-        }
-    }
-}
-
-template<typename LEFT, typename RIGHT, typename... RULES>
-consteval auto append_lli_group(
-    const LEFT& left,
-    const RIGHT& right,
-    const RULES&... rules
-)
-{
-    using left_t = std::remove_cvref_t<LEFT>;
-    using right_t = std::remove_cvref_t<RIGHT>;
-    if constexpr (
-        detail::is_fallback_error_v<left_t> ||
-        detail::is_fallback_error_v<right_t> ||
-        (detail::is_fallback_error_v<RULES> || ...)
-    )
-    {
-        return detail::fallback_mutable_group();
-    }
-    else
-    {
-        using append_err_t = std::conditional_t<
-            is_finalized_lli_group_v<left_t> || is_finalized_lli_group_v<right_t>,
-            detail::finalized_group_immutable_error<>,
-            std::conditional_t<
-                !detail::is_mutable_lli_group_v<left_t>,
-                detail::invalid_lli_root_error<left_t>,
-                std::conditional_t<
-                    !detail::is_mutable_lli_group_v<right_t>,
-                    detail::invalid_lli_root_error<right_t>,
-                    detail::first_bad_append_rule_error_t<RULES...>
-                >
-            >
-        >;
-
-        (void)sizeof(detail::trigger_diagnostic<append_err_t, detail::dependent_true_v<LEFT, RIGHT, RULES...>>);
-
-        if constexpr (!std::is_void_v<append_err_t>)
-        {
-            return detail::fallback_mutable_group();
-        }
-        else
-        {
-            return make_lli_group(left, right, rules...);
         }
     }
 }

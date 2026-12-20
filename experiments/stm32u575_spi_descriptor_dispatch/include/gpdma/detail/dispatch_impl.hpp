@@ -108,6 +108,32 @@ public:
     using step_for = typename checked_step_for<ExecutorImage>::type;
 
 private:
+    template<
+        typename ExecutorImage,
+        std::size_t StepCount,
+        bool Ok = std::is_void_v<exec_err_t<ExecutorImage>>
+    >
+    struct checked_fixed_step_chain_for
+    {
+        static_assert(
+            sizeof(trigger_diagnostic<exec_err_t<ExecutorImage>, dependent_true_v<ExecutorImage>>) > 0
+        );
+        using type = fixed_descriptor_step_chain<safe_executor_image_t<ExecutorImage>, StepCount>;
+    };
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    struct checked_fixed_step_chain_for<ExecutorImage, StepCount, true>
+    {
+        using type = fixed_descriptor_step_chain<safe_executor_image_t<ExecutorImage>, StepCount>;
+    };
+
+public:
+    template<typename ExecutorImage, std::size_t StepCount>
+        requires (StepCount > 0)
+    using fixed_step_chain_for =
+        typename checked_fixed_step_chain_for<ExecutorImage, StepCount>::type;
+
+private:
     static constexpr std::size_t selector_offset = impl_t::selector_offset;
     static constexpr std::size_t executor_offset = impl_t::executor_offset;
     static constexpr std::size_t patch_begin = impl_t::patch_begin;
@@ -169,13 +195,13 @@ public:
 
     template<typename ExecutorImage, std::size_t StepCount, std::convertible_to<ExecutorImage>... Args>
         requires (sizeof...(Args) == StepCount && StepCount > 0)
-    static constexpr std::array<safe_descriptor_step_t<ExecutorImage>, StepCount> make_step_ring(
-        const std::array<safe_descriptor_step_t<ExecutorImage>, StepCount>& self,
+    static constexpr std::array<descriptor_step<ExecutorImage>, StepCount> make_step_ring(
+        const std::array<descriptor_step<ExecutorImage>, StepCount>& self,
         root_type& execution_root,
         const Args&... executors
     )
     {
-        std::array<safe_descriptor_step_t<ExecutorImage>, StepCount> result{};
+        std::array<descriptor_step<ExecutorImage>, StepCount> result{};
         const std::array<ExecutorImage, StepCount> imgs{ static_cast<ExecutorImage>(executors)... };
         for (std::size_t i = 0; i < StepCount; ++i)
         {
@@ -187,13 +213,13 @@ public:
 
     template<typename ExecutorImage, std::size_t StepCount, std::convertible_to<ExecutorImage>... Args>
         requires (sizeof...(Args) == StepCount && StepCount > 0)
-    static constexpr std::array<safe_descriptor_step_t<ExecutorImage>, StepCount> make_steps(
-        const std::array<safe_descriptor_step_t<ExecutorImage>, StepCount>& self,
+    static constexpr std::array<descriptor_step<ExecutorImage>, StepCount> make_steps(
+        const std::array<descriptor_step<ExecutorImage>, StepCount>& self,
         root_type& execution_root,
         const Args&... executors
     )
     {
-        std::array<safe_descriptor_step_t<ExecutorImage>, StepCount> result{};
+        std::array<descriptor_step<ExecutorImage>, StepCount> result{};
         const std::array<ExecutorImage, StepCount> imgs{ static_cast<ExecutorImage>(executors)... };
         for (std::size_t i = 0; i < StepCount; ++i)
         {
@@ -201,6 +227,139 @@ public:
             result[i] = make_step<ExecutorImage>(next_ptr, execution_root, imgs[i]);
         }
         return result;
+    }
+
+private:
+    template<bool IsRing, typename ExecutorImage, std::size_t StepCount>
+        requires (StepCount > 0 && supported_descriptor_executor_image_v<ExecutorImage>)
+    struct fixed_step_chain_plan
+    {
+        using chain_type = fixed_descriptor_step_chain<ExecutorImage, StepCount>;
+        using type = chain_type;
+        std::array<ExecutorImage, StepCount> images{};
+
+        constexpr chain_type bind(const chain_type& self, root_type& execution_root) const
+        {
+            if constexpr (!layout_valid)
+            {
+                (void)self;
+                (void)execution_root;
+                return chain_type{};
+            }
+            else
+            {
+                using err_t = exec_err_t<ExecutorImage>;
+                (void)sizeof(trigger_diagnostic<err_t, dependent_true_v<ExecutorImage>>);
+                if constexpr (!std::is_void_v<err_t>)
+                {
+                    (void)self;
+                    (void)execution_root;
+                    return chain_type{};
+                }
+                else
+                {
+                    static_assert(
+                        patch_end_for<ExecutorImage> - patch_begin <=
+                            sizeof(descriptor_step<executor_lli_type>),
+                        "descriptor patch range must fit within Selector+Executor"
+                    );
+
+                    auto& selector = chain_node_at<impl_t::selector_node_index>(
+                        group_chain_at<impl_t::selector_chain_index>(execution_root)
+                    ).current;
+
+                    chain_type result{};
+                    for (std::size_t i = 0; i < StepCount; ++i)
+                    {
+                        const descriptor_step<ExecutorImage>* next_ptr = nullptr;
+                        if (i + 1 < StepCount)
+                        {
+                            next_ptr = self.steps + (i + 1);
+                        }
+                        else if constexpr (IsRing)
+                        {
+                            next_ptr = self.steps;
+                        }
+                        result.steps[i] = {
+                            .next_selector_csar_pointer = next_ptr,
+                            .next_selector_cdar_pointer = &selector.CSAR,
+                            .next_selector_cllr = (next_ptr == nullptr) ? 0U : selector_cllr_for<ExecutorImage>,
+                            .executor = images[i]
+                        };
+                    }
+                    return result;
+                }
+            }
+        }
+    };
+
+public:
+    template<typename FirstImage, typename... RestImages>
+        requires (std::convertible_to<const RestImages&, std::remove_cvref_t<FirstImage>> && ...)
+    static consteval auto plan_fixed_step_ring(
+        const FirstImage& first,
+        const RestImages&... rest
+    )
+    {
+        using raw_img_t = std::remove_cvref_t<FirstImage>;
+        using err_t = std::conditional_t<
+            !layout_valid,
+            void,
+            exec_err_t<raw_img_t>
+        >;
+        (void)sizeof(trigger_diagnostic<err_t, dependent_true_v<FirstImage, RestImages...>>);
+        using safe_img_t = safe_executor_image_t<raw_img_t>;
+        return fixed_step_chain_plan<true, safe_img_t, 1U + sizeof...(RestImages)>{
+            { static_cast<safe_img_t>(first), static_cast<safe_img_t>(rest)... }
+        };
+    }
+
+    template<typename FirstImage, typename... RestImages>
+        requires (std::convertible_to<const RestImages&, std::remove_cvref_t<FirstImage>> && ...)
+    static consteval auto plan_fixed_steps(
+        const FirstImage& first,
+        const RestImages&... rest
+    )
+    {
+        using raw_img_t = std::remove_cvref_t<FirstImage>;
+        using err_t = std::conditional_t<
+            !layout_valid,
+            void,
+            exec_err_t<raw_img_t>
+        >;
+        (void)sizeof(trigger_diagnostic<err_t, dependent_true_v<FirstImage, RestImages...>>);
+        using safe_img_t = safe_executor_image_t<raw_img_t>;
+        return fixed_step_chain_plan<false, safe_img_t, 1U + sizeof...(RestImages)>{
+            { static_cast<safe_img_t>(first), static_cast<safe_img_t>(rest)... }
+        };
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount, std::convertible_to<ExecutorImage>... Args>
+        requires (sizeof...(Args) == StepCount && StepCount > 0)
+    static constexpr fixed_descriptor_step_chain<ExecutorImage, StepCount> make_step_ring(
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& self,
+        root_type& execution_root,
+        const Args&... executors
+    )
+    {
+        const fixed_step_chain_plan<true, ExecutorImage, StepCount> plan{
+            { static_cast<ExecutorImage>(executors)... }
+        };
+        return plan.bind(self, execution_root);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount, std::convertible_to<ExecutorImage>... Args>
+        requires (sizeof...(Args) == StepCount && StepCount > 0)
+    static constexpr fixed_descriptor_step_chain<ExecutorImage, StepCount> make_steps(
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& self,
+        root_type& execution_root,
+        const Args&... executors
+    )
+    {
+        const fixed_step_chain_plan<false, ExecutorImage, StepCount> plan{
+            { static_cast<ExecutorImage>(executors)... }
+        };
+        return plan.bind(self, execution_root);
     }
 
     template<typename ExecutorImage, std::size_t StepCount, std::size_t StartIndex = 0>
@@ -285,6 +444,17 @@ public:
     }
 
     template<typename ExecutorImage, std::size_t StepCount, std::size_t StartIndex = 0>
+    static constexpr void initialize_selector(
+        root_type& image,
+        root_type& execution_root,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps,
+        start_at<StartIndex> start = {}
+    )
+    {
+        initialize_selector(image, execution_root, steps.steps, start);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount, std::size_t StartIndex = 0>
     static constexpr void connect_selector(
         root_type& root,
         const descriptor_step<ExecutorImage> (&steps)[StepCount],
@@ -304,11 +474,22 @@ public:
         initialize_selector(root, root, steps, start_at<StartIndex>{});
     }
 
-    template<typename ExecutorImage, std::size_t StepCount>
+    template<typename ExecutorImage, std::size_t StepCount, std::size_t StartIndex = 0>
+    static constexpr void connect_selector(
+        root_type& root,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps,
+        start_at<StartIndex> start = {}
+    )
+    {
+        initialize_selector(root, root, steps.steps, start);
+    }
+
+    template<RuntimeDispatchPolicy Policy = auto_dispatch, typename ExecutorImage, std::size_t StepCount>
     static constexpr bool connect_selector(
         root_type& root,
         const descriptor_step<ExecutorImage> (&steps)[StepCount],
-        std::size_t start_index
+        std::size_t start_index,
+        Policy = {}
     )
     {
         if (start_index >= StepCount)
@@ -333,11 +514,12 @@ public:
         return true;
     }
 
-    template<typename ExecutorImage, std::size_t StepCount>
+    template<RuntimeDispatchPolicy Policy = auto_dispatch, typename ExecutorImage, std::size_t StepCount>
     static constexpr bool connect_selector(
         root_type& root,
         const std::array<descriptor_step<ExecutorImage>, StepCount>& steps,
-        std::size_t start_index
+        std::size_t start_index,
+        Policy = {}
     )
     {
         if (start_index >= StepCount)
@@ -360,6 +542,17 @@ public:
             }
         }
         return true;
+    }
+
+    template<RuntimeDispatchPolicy Policy = auto_dispatch, typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool connect_selector(
+        root_type& root,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps,
+        std::size_t start_index,
+        Policy policy = {}
+    )
+    {
+        return connect_selector<Policy>(root, steps.steps, start_index, policy);
     }
 
     template<typename ExecutorImage, std::size_t StepCount>
@@ -383,7 +576,7 @@ public:
             }
             else
             {
-                if (!validate_root(image))
+                if (!validate_root_impl(image))
                 {
                     return false;
                 }
@@ -594,7 +787,7 @@ public:
             }
             else
             {
-                if (!validate_root(image))
+                if (!validate_root_impl(image))
                 {
                     return false;
                 }
@@ -900,7 +1093,7 @@ public:
             }
             else
             {
-                if (!validate_root(image))
+                if (!validate_root_impl(image))
                 {
                     return false;
                 }
@@ -1012,7 +1205,7 @@ public:
             }
             else
             {
-                if (!validate_root(image))
+                if (!validate_root_impl(image))
                 {
                     return false;
                 }
@@ -1135,7 +1328,7 @@ public:
             }
             else
             {
-                if (!validate_root(image))
+                if (!validate_root_impl(image))
                 {
                     return false;
                 }
@@ -1239,7 +1432,7 @@ public:
             }
             else
             {
-                if (!validate_root(image))
+                if (!validate_root_impl(image))
                 {
                     return false;
                 }
@@ -1373,7 +1566,7 @@ public:
             if constexpr (!std::is_void_v<err_t>) return true;
             else
             {
-                if (!validate_root(image)) return false;
+                if (!validate_root_impl(image)) return false;
                 const auto& selector = chain_node_at<impl_t::selector_node_index>(
                     group_chain_at<impl_t::selector_chain_index>(image)
                 ).current;
@@ -1543,6 +1736,246 @@ public:
         });
     }
 
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool validate(
+        const root_type& image,
+        const root_type& execution_root,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return validate(image, execution_root, steps.steps);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool validate(
+        const root_type& root,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return validate(root, steps.steps);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool validate_selector_preserved(
+        const root_type& image,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return validate_selector_preserved(image, steps.steps);
+    }
+
+    template<typename EntryPosition, typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool validate_selector_preserved_from_entry(
+        const root_type& image,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return validate_selector_preserved_from_entry<EntryPosition>(image, steps.steps);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool all_steps_reachable(
+        const root_type& image,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return all_steps_reachable(image, steps.steps);
+    }
+
+    template<typename EntryPosition, typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool all_dispatch_reachable(
+        const root_type& image,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return all_dispatch_reachable<EntryPosition>(image, steps.steps);
+    }
+
+    template<typename EntryPosition, typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool is_acyclic(
+        const root_type& image,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return is_acyclic<EntryPosition>(image, steps.steps);
+    }
+
+    template<typename EntryPosition, typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool validate_no_empty_loops(
+        const root_type& image,
+        const fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps
+    )
+    {
+        return validate_no_empty_loops<EntryPosition>(image, steps.steps);
+    }
+
+private:
+    template<typename ExecutorImage, typename StepsContainer>
+    static constexpr void set_next_mode_a_impl(
+        StepsContainer& steps,
+        std::size_t from_index,
+        std::size_t to_index,
+        root_type& execution_root
+    )
+    {
+        if constexpr (layout_valid)
+        {
+            using err_t = exec_err_t<ExecutorImage>;
+            (void)sizeof(trigger_diagnostic<err_t, dependent_true_v<ExecutorImage>>);
+            if constexpr (std::is_void_v<err_t>)
+            {
+                static_assert(
+                    patch_end_for<ExecutorImage> - patch_begin <=
+                        sizeof(descriptor_step<executor_lli_type>),
+                    "descriptor patch range must fit within Selector+Executor"
+                );
+                auto& execution_selector =
+                    chain_node_at<impl_t::selector_node_index>(
+                        group_chain_at<impl_t::selector_chain_index>(execution_root)
+                    ).current;
+                steps[from_index].next_selector_csar_pointer = &steps[to_index];
+                steps[from_index].next_selector_cdar_pointer = &execution_selector.CSAR;
+                steps[from_index].next_selector_cllr = selector_cllr_for<ExecutorImage>;
+            }
+        }
+    }
+
+public:
+    template<std::size_t FromIndex, std::size_t ToIndex, typename ExecutorImage, std::size_t StepCount>
+        requires (FromIndex < StepCount && ToIndex < StepCount)
+    static constexpr void set_next(
+        descriptor_step<ExecutorImage> (&steps)[StepCount],
+        root_type& execution_root
+    )
+    {
+        set_next_mode_a_impl<ExecutorImage>(steps, FromIndex, ToIndex, execution_root);
+    }
+
+    template<std::size_t Index, typename ExecutorImage, std::size_t StepCount>
+        requires (Index < StepCount)
+    static constexpr void set_end(descriptor_step<ExecutorImage> (&steps)[StepCount])
+    {
+        steps[Index].next_selector_csar_pointer = nullptr;
+        steps[Index].next_selector_cllr = 0U;
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool set_next(
+        descriptor_step<ExecutorImage> (&steps)[StepCount],
+        std::size_t from_index,
+        std::size_t to_index,
+        root_type& execution_root
+    )
+    {
+        if (from_index >= StepCount || to_index >= StepCount)
+        {
+            return false;
+        }
+        set_next_mode_a_impl<ExecutorImage>(steps, from_index, to_index, execution_root);
+        return true;
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool set_end(
+        descriptor_step<ExecutorImage> (&steps)[StepCount],
+        std::size_t index
+    )
+    {
+        if (index >= StepCount)
+        {
+            return false;
+        }
+        steps[index].next_selector_csar_pointer = nullptr;
+        steps[index].next_selector_cllr = 0U;
+        return true;
+    }
+
+    template<std::size_t FromIndex, std::size_t ToIndex, typename ExecutorImage, std::size_t StepCount>
+        requires (FromIndex < StepCount && ToIndex < StepCount)
+    static constexpr void set_next(
+        std::array<descriptor_step<ExecutorImage>, StepCount>& steps,
+        root_type& execution_root
+    )
+    {
+        set_next_mode_a_impl<ExecutorImage>(steps, FromIndex, ToIndex, execution_root);
+    }
+
+    template<std::size_t Index, typename ExecutorImage, std::size_t StepCount>
+        requires (Index < StepCount)
+    static constexpr void set_end(std::array<descriptor_step<ExecutorImage>, StepCount>& steps)
+    {
+        steps[Index].next_selector_csar_pointer = nullptr;
+        steps[Index].next_selector_cllr = 0U;
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool set_next(
+        std::array<descriptor_step<ExecutorImage>, StepCount>& steps,
+        std::size_t from_index,
+        std::size_t to_index,
+        root_type& execution_root
+    )
+    {
+        if (from_index >= StepCount || to_index >= StepCount)
+        {
+            return false;
+        }
+        set_next_mode_a_impl<ExecutorImage>(steps, from_index, to_index, execution_root);
+        return true;
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool set_end(
+        std::array<descriptor_step<ExecutorImage>, StepCount>& steps,
+        std::size_t index
+    )
+    {
+        if (index >= StepCount)
+        {
+            return false;
+        }
+        steps[index].next_selector_csar_pointer = nullptr;
+        steps[index].next_selector_cllr = 0U;
+        return true;
+    }
+
+    template<std::size_t FromIndex, std::size_t ToIndex, typename ExecutorImage, std::size_t StepCount>
+        requires (FromIndex < StepCount && ToIndex < StepCount)
+    static constexpr void set_next(
+        fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps,
+        root_type& execution_root
+    )
+    {
+        set_next<FromIndex, ToIndex>(steps.steps, execution_root);
+    }
+
+    template<std::size_t Index, typename ExecutorImage, std::size_t StepCount>
+        requires (Index < StepCount)
+    static constexpr void set_end(fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps)
+    {
+        set_end<Index>(steps.steps);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool set_next(
+        fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps,
+        std::size_t from_index,
+        std::size_t to_index,
+        root_type& execution_root
+    )
+    {
+        return set_next(steps.steps, from_index, to_index, execution_root);
+    }
+
+    template<typename ExecutorImage, std::size_t StepCount>
+    static constexpr bool set_end(
+        fixed_descriptor_step_chain<ExecutorImage, StepCount>& steps,
+        std::size_t index
+    )
+    {
+        return set_end(steps.steps, index);
+    }
+
     // ========================================================================
     // Mode B: 可変サイズパックチェーン (16Bヘッダ: CBR1/CSAR/CDAR/CLLR)
     // ========================================================================
@@ -1600,11 +2033,11 @@ private:
             const void* next_ptr = nullptr;
             if constexpr (Index + 1 < sizeof...(StepImages))
             {
-                next_ptr = &self.template step<Index + 1>();
+                next_ptr = &step_node_ref<Index + 1>(self.nodes);
             }
             else if constexpr (IsRing)
             {
-                next_ptr = &self.template step<0>();
+                next_ptr = &step_node_ref<0>(self.nodes);
             }
 
             return variable_descriptor_step<cur_img_t>{
@@ -1637,7 +2070,7 @@ private:
                     IsRing
                 );
                 chain_type result{};
-                ((result.template step<Indices>() = build_step<Indices>(self, execution_root, hdr)), ...);
+                ((step_node_ref<Indices>(result.nodes) = build_step<Indices>(self, execution_root, hdr)), ...);
                 return result;
             }
         }
@@ -1660,7 +2093,7 @@ public:
         >;
         (void)sizeof(trigger_diagnostic<err_t, dependent_true_v<StepImages...>>);
         return step_chain_plan<true, std::remove_cvref_t<StepImages>...>{
-            step_image_pack<std::remove_cvref_t<StepImages>...>{ images... }
+            make_step_image_pack(images...)
         };
     }
 
@@ -1675,7 +2108,7 @@ public:
         >;
         (void)sizeof(trigger_diagnostic<err_t, dependent_true_v<StepImages...>>);
         return step_chain_plan<false, std::remove_cvref_t<StepImages>...>{
-            step_image_pack<std::remove_cvref_t<StepImages>...>{ images... }
+            make_step_image_pack(images...)
         };
     }
 
@@ -1694,7 +2127,7 @@ public:
         >;
         (void)sizeof(trigger_diagnostic<err_t, dependent_true_v<StepImages...>>);
         const step_chain_plan<true, std::remove_cvref_t<StepImages>...> plan{
-            step_image_pack<std::remove_cvref_t<StepImages>...>{ images... }
+            make_step_image_pack(images...)
         };
         return plan.bind(self, execution_root);
     }
@@ -1714,7 +2147,7 @@ public:
         >;
         (void)sizeof(trigger_diagnostic<err_t, dependent_true_v<StepImages...>>);
         const step_chain_plan<false, std::remove_cvref_t<StepImages>...> plan{
-            step_image_pack<std::remove_cvref_t<StepImages>...>{ images... }
+            make_step_image_pack(images...)
         };
         return plan.bind(self, execution_root);
     }
@@ -1761,7 +2194,7 @@ public:
                     ).current;
 
                 selector.CBR1 = hdr.effective[StartIndex].cbr1;
-                selector.CSAR_pointer = &steps.template step<StartIndex>();
+                selector.CSAR_pointer = &step_node_ref<StartIndex>(steps.nodes);
                 selector.CDAR_pointer = &execution_selector.CBR1;
                 selector.CLLR = hdr.effective[StartIndex].cllr;
             }
@@ -1787,16 +2220,132 @@ private:
     )
     {
         const void* ptr = nullptr;
-        ((idx == Indices ? (ptr = &steps.template step<Indices>(), true) : false) || ...);
+        (void)((idx == Indices ? (ptr = &step_node_ref<Indices>(steps.nodes), true) : false) || ...);
         return ptr;
     }
 
-public:
+    template<std::size_t Index, typename Nodes>
+    static consteval std::size_t step_node_byte_offset()
+    {
+        static_assert(std::is_standard_layout_v<Nodes>);
+        if constexpr (Index == 0)
+        {
+            return offsetof(Nodes, current);
+        }
+        else
+        {
+            return offsetof(Nodes, next) +
+                step_node_byte_offset<Index - 1, decltype(Nodes::next)>();
+        }
+    }
+
+    template<std::size_t Index, typename... StepImages>
+    static consteval std::size_t chain_step_byte_offset()
+    {
+        using chain_t = descriptor_step_chain<StepImages...>;
+        static_assert(std::is_standard_layout_v<chain_t>);
+        return offsetof(chain_t, nodes) +
+            step_node_byte_offset<Index, decltype(chain_t::nodes)>();
+    }
+
+    template<std::size_t Index, typename... StepImages>
+    static consteval step_header_entry effective_step_header_at()
+    {
+        return compute_step_header_table<executor_lli_type, StepImages...>(
+            static_cast<uint32_t>(executor_offset),
+            16,
+            false
+        ).effective[Index];
+    }
+
+    template<typename OffsetType>
+    struct runtime_step_table_entry
+    {
+        uint16_t cbr1 = 0;
+        OffsetType byte_offset = 0;
+        uint32_t cllr = 0;
+    };
+    static_assert(sizeof(runtime_step_table_entry<uint16_t>) == 8);
+
+    template<typename OffsetType, typename... StepImages, std::size_t... Is>
+    static consteval std::array<runtime_step_table_entry<OffsetType>, sizeof...(StepImages)>
+    make_runtime_step_table(std::index_sequence<Is...>)
+    {
+        const auto hdr = compute_step_header_table<executor_lli_type, StepImages...>(
+            static_cast<uint32_t>(executor_offset),
+            16,
+            false
+        );
+        return {{
+            runtime_step_table_entry<OffsetType>{
+                .cbr1 = static_cast<uint16_t>(hdr.effective[Is].cbr1),
+                .byte_offset = static_cast<OffsetType>(chain_step_byte_offset<Is, StepImages...>()),
+                .cllr = hdr.effective[Is].cllr
+            }...
+        }};
+    }
+
     template<typename... StepImages>
+    struct runtime_step_table_holder
+    {
+        static constexpr std::size_t total_bytes = sizeof(descriptor_step_chain<StepImages...>);
+        using offset_type = std::conditional_t<(total_bytes <= 0xFFFFU), uint16_t, std::size_t>;
+        static constexpr auto value = make_runtime_step_table<offset_type, StepImages...>(
+            std::index_sequence_for<StepImages...>{}
+        );
+    };
+
+    template<typename... StepImages, std::size_t... Is>
+    static constexpr void connect_selector_literal_impl(
+        selector_lli_type& selector,
+        const descriptor_step_chain<StepImages...>& steps,
+        std::size_t start_index,
+        std::index_sequence<Is...>
+    ) noexcept
+    {
+        selector.CDAR_pointer = &selector.CBR1;
+        (void)((start_index == Is
+            ? (selector.CBR1 = effective_step_header_at<Is, StepImages...>().cbr1,
+               selector.CSAR_pointer = &step_node_ref<Is>(steps.nodes),
+               selector.CLLR = effective_step_header_at<Is, StepImages...>().cllr,
+               true)
+            : false) || ...);
+    }
+
+    template<typename... StepImages>
+    static constexpr void connect_selector_table_impl(
+        selector_lli_type& selector,
+        const descriptor_step_chain<StepImages...>& steps,
+        std::size_t start_index
+    ) noexcept
+    {
+        const auto entry = runtime_step_table_holder<StepImages...>::value[start_index];
+        selector.CBR1 = entry.cbr1;
+        if (std::is_constant_evaluated())
+        {
+            selector.CSAR_pointer = chain_step_addr_at(
+                steps,
+                start_index,
+                std::index_sequence_for<StepImages...>{}
+            );
+        }
+        else
+        {
+            selector.CSAR_pointer = static_cast<const void*>(
+                reinterpret_cast<const uint8_t*>(&steps) + entry.byte_offset
+            );
+        }
+        selector.CDAR_pointer = &selector.CBR1;
+        selector.CLLR = entry.cllr;
+    }
+
+public:
+    template<RuntimeDispatchPolicy Policy = auto_dispatch, typename... StepImages>
     static constexpr bool connect_selector(
         root_type& root,
         const descriptor_step_chain<StepImages...>& steps,
-        std::size_t start_index
+        std::size_t start_index,
+        Policy = {}
     )
     {
         constexpr std::size_t N = sizeof...(StepImages);
@@ -1806,19 +2355,36 @@ public:
         }
         if constexpr (layout_valid)
         {
-            constexpr auto hdr = compute_step_header_table<executor_lli_type, StepImages...>(
-                static_cast<uint32_t>(executor_offset),
-                16,
-                false
-            );
-            auto& selector = chain_node_at<impl_t::selector_node_index>(
-                group_chain_at<impl_t::selector_chain_index>(root)
-            ).current;
+            using err_t = std::conditional_t<
+                valid_variable_step_sequence<false, StepImages...>(),
+                void,
+                invalid_variable_step_chain_error<>
+            >;
+            (void)sizeof(trigger_diagnostic<err_t, dependent_true_v<StepImages...>>);
+            if constexpr (std::is_void_v<err_t>)
+            {
+                auto& selector = chain_node_at<impl_t::selector_node_index>(
+                    group_chain_at<impl_t::selector_chain_index>(root)
+                ).current;
 
-            selector.CBR1 = hdr.effective[start_index].cbr1;
-            selector.CSAR_pointer = chain_step_addr_at(steps, start_index, std::index_sequence_for<StepImages...>{});
-            selector.CDAR_pointer = &selector.CBR1;
-            selector.CLLR = hdr.effective[start_index].cllr;
+                using policy_t = std::remove_cvref_t<Policy>;
+                if constexpr (
+                    std::same_as<policy_t, literal_dispatch> ||
+                    (std::same_as<policy_t, auto_dispatch> && N <= auto_dispatch::literal_threshold)
+                )
+                {
+                    connect_selector_literal_impl(
+                        selector,
+                        steps,
+                        start_index,
+                        std::index_sequence_for<StepImages...>{}
+                    );
+                }
+                else
+                {
+                    connect_selector_table_impl(selector, steps, start_index);
+                }
+            }
         }
         return true;
     }
@@ -1842,9 +2408,9 @@ public:
                     group_chain_at<impl_t::selector_chain_index>(execution_root)
                 ).current;
 
-            auto& from_step = steps.template step<FromIndex>();
+            auto& from_step = step_node_ref<FromIndex>(steps.nodes);
             from_step.next_selector_cbr1 = hdr.effective[ToIndex].cbr1;
-            from_step.next_selector_csar_pointer = &steps.template step<ToIndex>();
+            from_step.next_selector_csar_pointer = &step_node_ref<ToIndex>(steps.nodes);
             from_step.next_selector_cdar_pointer = &execution_selector.CBR1;
             from_step.next_selector_cllr = hdr.effective[ToIndex].cllr;
         }
@@ -1854,10 +2420,108 @@ public:
         requires (Index < sizeof...(StepImages))
     static constexpr void set_end(descriptor_step_chain<StepImages...>& steps)
     {
-        auto& target = steps.template step<Index>();
+        auto& target = step_node_ref<Index>(steps.nodes);
         target.next_selector_cbr1 = 0U;
         target.next_selector_csar_pointer = nullptr;
         target.next_selector_cllr = 0U;
+    }
+
+private:
+    template<typename... StepImages, std::size_t... Is>
+    static constexpr void set_next_mode_b_apply(
+        descriptor_step_chain<StepImages...>& steps,
+        std::size_t from_index,
+        std::size_t to_index,
+        const step_header_plan<sizeof...(StepImages)>& hdr,
+        uint32_t* execution_cbr1_ptr,
+        std::index_sequence<Is...>
+    )
+    {
+        const void* to_ptr = nullptr;
+        uint32_t to_cbr1 = 0U;
+        uint32_t to_cllr = 0U;
+        (void)((to_index == Is
+            ? (to_ptr = &step_node_ref<Is>(steps.nodes),
+               to_cbr1 = hdr.effective[Is].cbr1,
+               to_cllr = hdr.effective[Is].cllr,
+               true)
+            : false) || ...);
+
+        auto assign_from = [&](auto& from_step) {
+            from_step.next_selector_cbr1 = to_cbr1;
+            from_step.next_selector_csar_pointer = to_ptr;
+            from_step.next_selector_cdar_pointer = execution_cbr1_ptr;
+            from_step.next_selector_cllr = to_cllr;
+        };
+
+        (void)((from_index == Is ? (assign_from(step_node_ref<Is>(steps.nodes)), true) : false) || ...);
+    }
+
+    template<typename... StepImages, std::size_t... Is>
+    static constexpr void set_end_mode_b_apply(
+        descriptor_step_chain<StepImages...>& steps,
+        std::size_t index,
+        std::index_sequence<Is...>
+    )
+    {
+        auto clear_step = [](auto& target) {
+            target.next_selector_cbr1 = 0U;
+            target.next_selector_csar_pointer = nullptr;
+            target.next_selector_cllr = 0U;
+        };
+        (void)((index == Is ? (clear_step(step_node_ref<Is>(steps.nodes)), true) : false) || ...);
+    }
+
+public:
+    template<typename... StepImages>
+    static constexpr bool set_next(
+        descriptor_step_chain<StepImages...>& steps,
+        std::size_t from_index,
+        std::size_t to_index,
+        root_type& execution_root
+    )
+    {
+        constexpr std::size_t N = sizeof...(StepImages);
+        if (from_index >= N || to_index >= N)
+        {
+            return false;
+        }
+        if constexpr (layout_valid)
+        {
+            constexpr auto hdr = compute_step_header_table<executor_lli_type, StepImages...>(
+                static_cast<uint32_t>(executor_offset),
+                16,
+                false
+            );
+            auto& execution_selector =
+                chain_node_at<impl_t::selector_node_index>(
+                    group_chain_at<impl_t::selector_chain_index>(execution_root)
+                ).current;
+            set_next_mode_b_apply(
+                steps,
+                from_index,
+                to_index,
+                hdr,
+                &execution_selector.CBR1,
+                std::index_sequence_for<StepImages...>{}
+            );
+        }
+        return true;
+    }
+
+    template<typename... StepImages>
+    static constexpr bool set_end(
+        descriptor_step_chain<StepImages...>& steps,
+        std::size_t index
+    )
+    {
+        constexpr std::size_t N = sizeof...(StepImages);
+        if (index >= N)
+        {
+            return false;
+        }
+        set_end_mode_b_apply(steps, index, std::index_sequence_for<StepImages...>{});
+        return true;
     }
 
 private:
@@ -1886,7 +2550,7 @@ private:
         const descriptor_step_chain<StepImages...>& steps
     )
     {
-        const auto& st = steps.template step<Index>();
+        const auto& st = step_node_ref<Index>(steps.nodes);
         using img_t = std::remove_cvref_t<decltype(st.executor)>;
         chain_step_summary s{};
         s.addr = &st;
@@ -1941,7 +2605,8 @@ private:
     static constexpr step_link_table<StepCount> build_chain_link_table(
         const root_type& image,
         const root_type& execution_root,
-        const std::array<chain_step_summary, StepCount>& summaries
+        const std::array<chain_step_summary, StepCount>& summaries,
+        bool check_execution_cdar = true
     )
     {
         step_link_table<StepCount> table{};
@@ -1951,8 +2616,11 @@ private:
         const auto& execution_selector = chain_node_at<impl_t::selector_node_index>(
             group_chain_at<impl_t::selector_chain_index>(execution_root)
         ).current;
+        const void* const expected_cdar = check_execution_cdar
+            ? static_cast<const void*>(&execution_selector.CBR1)
+            : selector.CDAR_pointer;
 
-        if (selector.CDAR_pointer != static_cast<const void*>(&execution_selector.CBR1))
+        if (expected_cdar == nullptr || selector.CDAR_pointer != expected_cdar)
         {
             return table;
         }
@@ -2000,7 +2668,7 @@ private:
 
         for (std::size_t i = 0; i < StepCount; ++i)
         {
-            if (summaries[i].next_cdar_ptr != static_cast<const void*>(&execution_selector.CBR1))
+            if (summaries[i].next_cdar_ptr != expected_cdar)
             {
                 return table;
             }
@@ -2072,7 +2740,7 @@ public:
         }
         else
         {
-            if (!validate_root(image))
+            if (!validate_root_impl(image))
             {
                 return false;
             }
@@ -2236,7 +2904,7 @@ public:
         }
         else
         {
-            if (!validate_root(image))
+            if (!validate_root_impl(image))
             {
                 return false;
             }
@@ -2370,10 +3038,10 @@ public:
         if constexpr (!layout_valid) return true;
         else
         {
-            if (!validate_root(image)) return false;
+            if (!validate_root_impl(image)) return false;
             constexpr std::size_t StepCount = sizeof...(StepImages);
             const auto summaries = summarize_chain_steps(steps);
-            const auto table = build_chain_link_table(image, image, summaries);
+            const auto table = build_chain_link_table(image, image, summaries, false);
             if (!table.valid) return false;
 
             constexpr std::size_t total_nodes = root_total_nodes<root_type>();
@@ -2438,10 +3106,10 @@ public:
             if constexpr (!std::is_void_v<pos_err_t>) return true;
             else
             {
-                if (!validate_root(image)) return false;
+                if (!validate_root_impl(image)) return false;
                 constexpr std::size_t StepCount = sizeof...(StepImages);
                 const auto summaries = summarize_chain_steps(steps);
-                const auto table = build_chain_link_table(image, image, summaries);
+                const auto table = build_chain_link_table(image, image, summaries, false);
                 if (!table.valid) return false;
 
                 constexpr std::size_t total_nodes = root_total_nodes<root_type>();
@@ -2510,10 +3178,10 @@ public:
             if constexpr (!std::is_void_v<pos_err_t>) return true;
             else
             {
-                if (!validate_root(image)) return false;
+                if (!validate_root_impl(image)) return false;
                 constexpr std::size_t StepCount = sizeof...(StepImages);
                 const auto summaries = summarize_chain_steps(steps);
-                const auto table = build_chain_link_table(image, image, summaries);
+                const auto table = build_chain_link_table(image, image, summaries, false);
                 if (!table.valid) return false;
 
                 constexpr std::size_t total_nodes = root_total_nodes<root_type>();
@@ -2576,10 +3244,10 @@ public:
             if constexpr (!std::is_void_v<pos_err_t>) return true;
             else
             {
-                if (!validate_root(image)) return false;
+                if (!validate_root_impl(image)) return false;
                 constexpr std::size_t StepCount = sizeof...(StepImages);
                 const auto summaries = summarize_chain_steps(steps);
-                const auto table = build_chain_link_table(image, image, summaries);
+                const auto table = build_chain_link_table(image, image, summaries, false);
                 if (!table.valid) return false;
 
                 constexpr std::size_t total_nodes = root_total_nodes<root_type>();

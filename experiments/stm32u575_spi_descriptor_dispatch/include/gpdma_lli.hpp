@@ -5,7 +5,7 @@
 #include "gpdma/chain.hpp"
 #include "gpdma/types.hpp"
 #include "gpdma/group.hpp"
-#include "gpdma/validation.hpp"
+#include "gpdma/check.hpp"
 #include "gpdma/step.hpp"
 #include "gpdma/dispatch.hpp"
 #include "gpdma/loader.hpp"

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <type_traits>
 
 namespace gpdma::detail
 {
@@ -101,5 +102,40 @@ struct step_image_pack<HeadImage, NextImage, TailImages...>
         }
     }
 };
+
+template<std::size_t Index, typename Nodes>
+constexpr auto& step_node_ref(Nodes& nodes) noexcept
+{
+    if constexpr (Index == 0)
+    {
+        return nodes.current;
+    }
+    else
+    {
+        return step_node_ref<Index - 1>(nodes.next);
+    }
+}
+
+template<typename HeadImage>
+constexpr step_image_pack<std::remove_cvref_t<HeadImage>>
+make_step_image_pack(const HeadImage& head)
+{
+    return { head };
+}
+
+template<typename HeadImage, typename NextImage, typename... TailImages>
+constexpr step_image_pack<
+    std::remove_cvref_t<HeadImage>,
+    std::remove_cvref_t<NextImage>,
+    std::remove_cvref_t<TailImages>...
+>
+make_step_image_pack(
+    const HeadImage& head,
+    const NextImage& next,
+    const TailImages&... tail
+)
+{
+    return { head, make_step_image_pack(next, tail...) };
+}
 
 } // namespace gpdma::detail

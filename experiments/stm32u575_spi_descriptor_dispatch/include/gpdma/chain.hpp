@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 #include "gpdma/registers.hpp"
 #include "gpdma/detail/layout_traits.hpp"
@@ -45,61 +46,135 @@ concept DESCType =
     std::same_as<T, std::remove_cvref_t<T>> &&
     valid_desc_layout<T>();
 
-// 異なるLLI型をそのまま保持する単方向チェーン
+// 異なるLLI型をそのまま保持する平衡二分木チェーン（標準レイアウト・連続配置）
 template<LLIType... Ts>
-struct LLI_Node;
+struct chain;
+
+namespace detail
+{
+
+template<std::size_t I, typename T>
+struct indexed_type
+{
+    using type = T;
+};
+
+template<typename Seq, typename... Ts>
+struct type_map_impl;
+
+template<std::size_t... Is, typename... Ts>
+struct type_map_impl<std::index_sequence<Is...>, Ts...>
+    : indexed_type<Is, Ts>...
+{
+};
+
+template<std::size_t I, typename T>
+indexed_type<I, T> select_indexed_type(const indexed_type<I, T>&);
+
+template<std::size_t I, typename Map>
+using map_element_t = typename decltype(select_indexed_type<I>(Map{}))::type;
+
+template<std::size_t I, typename... Ts>
+using pack_element_t = map_element_t<I, type_map_impl<std::index_sequence_for<Ts...>, Ts...>>;
+
+template<std::size_t Offset, typename Seq, typename Map>
+struct slice_chain_impl;
+
+template<std::size_t Offset, std::size_t... Is, typename Map>
+struct slice_chain_impl<Offset, std::index_sequence<Is...>, Map>
+{
+    using type = chain<map_element_t<Offset + Is, Map>...>;
+};
+
+template<std::size_t I, typename T>
+struct indexed_ref
+{
+    const T& ref;
+};
+
+template<typename Seq, typename... Ts>
+struct ref_pack_impl;
+
+template<std::size_t... Is, typename... Ts>
+struct ref_pack_impl<std::index_sequence<Is...>, Ts...>
+    : indexed_ref<Is, Ts>...
+{
+};
+
+template<std::size_t I, typename T>
+constexpr const T& get_ref(const indexed_ref<I, T>& r) noexcept
+{
+    return r.ref;
+}
+
+template<typename Chain, std::size_t BaseIndex, typename Refs>
+consteval Chain build_chain_from_refs(const Refs& refs)
+{
+    if constexpr (Chain::node_count == 1)
+    {
+        auto copy = get_ref<BaseIndex>(refs);
+        copy.CLLR = 0;
+        return Chain{ copy };
+    }
+    else
+    {
+        return Chain{
+            build_chain_from_refs<typename Chain::left_type, BaseIndex>(refs),
+            build_chain_from_refs<typename Chain::right_type, BaseIndex + Chain::left_count>(refs)
+        };
+    }
+}
+
+template<std::size_t... Is, typename... Ts>
+consteval auto make_chain_impl(std::index_sequence<Is...>, const Ts&... nodes)
+{
+    const ref_pack_impl<std::index_sequence<Is...>, Ts...> refs{
+        indexed_ref<Is, Ts>{ nodes }...
+    };
+    return build_chain_from_refs<chain<Ts...>, 0>(refs);
+}
+
+} // namespace detail
 
 template<LLIType Head>
-struct LLI_Node<Head>
+struct chain<Head>
 {
+    static constexpr std::size_t node_count = 1;
     Head current;
 };
 
 template<
-    LLIType Head,
-    LLIType Next,
-    LLIType... Tail
+    LLIType First,
+    LLIType Second,
+    LLIType... Rest
 >
-struct LLI_Node<Head, Next, Tail...>
+struct chain<First, Second, Rest...>
 {
-    Head current;
-    LLI_Node<Next, Tail...> next;
+    static constexpr std::size_t node_count = 2 + sizeof...(Rest);
+    static constexpr std::size_t left_count = node_count / 2;
+    static constexpr std::size_t right_count = node_count - left_count;
+
+    using map_type = detail::type_map_impl<
+        std::index_sequence_for<First, Second, Rest...>,
+        First, Second, Rest...
+    >;
+    using left_type = typename detail::slice_chain_impl<
+        0, std::make_index_sequence<left_count>, map_type
+    >::type;
+    using right_type = typename detail::slice_chain_impl<
+        left_count, std::make_index_sequence<right_count>, map_type
+    >::type;
+
+    left_type left;
+    right_type right;
 };
 
 // LLI値からチェーンを組み立てる。CLLRはグループ生成時に設定する
-template<LLIType Head>
-consteval auto make_lli(Head head)
+template<LLIType... Ts>
+    requires (sizeof...(Ts) > 0)
+consteval auto make_chain(const Ts&... nodes)
 {
-    head.CLLR = 0;
-
-    return LLI_Node<Head>
-    {
-        head
-    };
-}
-
-template<
-    LLIType Head,
-    LLIType Next,
-    LLIType... Tail
->
-consteval auto make_lli(
-    Head head,
-    Next next,
-    Tail... tail
-)
-{
-    head.CLLR = 0;
-
-    return LLI_Node<
-        Head,
-        Next,
-        Tail...
-    >
-    {
-        head,
-        make_lli(next, tail...)
-    };
+    return detail::make_chain_impl(std::index_sequence_for<Ts...>{}, nodes...);
 }
 
 // CLLBAR基準のオフセットとLLI型の更新フラグから次のCLLR値を作る
@@ -120,7 +195,7 @@ struct node_traits;
 
 template<LLIType HEAD>
 struct node_traits<
-    LLI_Node<HEAD>
+    chain<HEAD>
 >
 {
     static constexpr bool last = true;
@@ -130,50 +205,49 @@ struct node_traits<
 };
 
 template<
-    LLIType HEAD,
-    LLIType NEXT,
-    LLIType... TAIL
+    LLIType FIRST,
+    LLIType SECOND,
+    LLIType... REST
 >
 struct node_traits<
-    LLI_Node<
-        HEAD,
-        NEXT,
-        TAIL...
+    chain<
+        FIRST,
+        SECOND,
+        REST...
     >
 >
 {
     static constexpr bool last = false;
-    static constexpr std::size_t size =
-        1 + node_traits<LLI_Node<NEXT, TAIL...>>::size;
+    static constexpr std::size_t size = 2 + sizeof...(REST);
 
-    using current_type = HEAD;
-
-    using next_type =
-        LLI_Node<
-            NEXT,
-            TAIL...
-        >;
+    using current_type = FIRST;
 };
 
 template<typename T>
-concept LLIChainType =
+concept ChainType =
     requires {
         typename node_traits<T>::current_type;
     };
 
-// チェーン内の指定したノードを取得する。
+// チェーン内の指定したノードを取得する（O(log N)）。
 template<std::size_t Index, typename NODE>
 constexpr decltype(auto) chain_node_at(
     NODE& node
 )
 {
-    if constexpr (Index == 0)
+    using node_t = std::remove_cvref_t<NODE>;
+    if constexpr (node_traits<node_t>::last)
     {
+        static_assert(Index == 0, "chain_node_at index out of range");
         return (node);
+    }
+    else if constexpr (Index < node_t::left_count)
+    {
+        return chain_node_at<Index>(node.left);
     }
     else
     {
-        return chain_node_at<Index - 1>(node.next);
+        return chain_node_at<Index - node_t::left_count>(node.right);
     }
 }
 
@@ -182,49 +256,54 @@ constexpr decltype(auto) chain_node_at(
     const NODE& node
 )
 {
-    if constexpr (Index == 0)
+    using node_t = std::remove_cvref_t<NODE>;
+    if constexpr (node_traits<node_t>::last)
     {
+        static_assert(Index == 0, "chain_node_at index out of range");
         return (node);
+    }
+    else if constexpr (Index < node_t::left_count)
+    {
+        return chain_node_at<Index>(node.left);
     }
     else
     {
-        return chain_node_at<Index - 1>(node.next);
+        return chain_node_at<Index - node_t::left_count>(node.right);
     }
 }
 
-// チェーン内の指定ノード位置をチェーン先頭からのオフセットで求める。
+// チェーン内の指定ノード位置をチェーン先頭からのオフセットで求める（O(log N)）。
 template<std::size_t Index, typename NODE>
 constexpr std::size_t chain_node_offset()
 {
-    if constexpr (Index == 0)
+    if constexpr (node_traits<NODE>::last)
     {
+        static_assert(Index == 0, "chain_node_offset index out of range");
         return offsetof(NODE, current);
+    }
+    else if constexpr (Index < NODE::left_count)
+    {
+        return
+            offsetof(NODE, left) +
+            chain_node_offset<Index, typename NODE::left_type>();
     }
     else
     {
-        using next_t = typename node_traits<NODE>::next_type;
-
         return
-            offsetof(NODE, next) +
-            chain_node_offset<Index - 1, next_t>();
+            offsetof(NODE, right) +
+            chain_node_offset<Index - NODE::left_count, typename NODE::right_type>();
     }
 }
 
-// チェーン内の指定ノード型を取得する。
+// チェーン内の指定ノード型を取得する（O(1)）。
 template<std::size_t Index, typename NODE>
 struct chain_node_type;
 
-template<typename HEAD, typename... TAIL>
-struct chain_node_type<0, LLI_Node<HEAD, TAIL...>>
+template<std::size_t Index, LLIType... Ts>
+    requires (Index < sizeof...(Ts))
+struct chain_node_type<Index, chain<Ts...>>
 {
-    using type = LLI_Node<HEAD, TAIL...>;
-};
-
-template<std::size_t Index, typename HEAD, typename NEXT, typename... TAIL>
-    requires (Index > 0)
-struct chain_node_type<Index, LLI_Node<HEAD, NEXT, TAIL...>>
-    : chain_node_type<Index - 1, LLI_Node<NEXT, TAIL...>>
-{
+    using type = chain<detail::pack_element_t<Index, Ts...>>;
 };
 
 } // namespace gpdma

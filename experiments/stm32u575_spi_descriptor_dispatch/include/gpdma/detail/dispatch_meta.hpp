@@ -7,7 +7,7 @@
 
 #include "gpdma/step.hpp"
 #include "gpdma/group.hpp"
-#include "gpdma/validation.hpp"
+#include "gpdma/check.hpp"
 
 namespace gpdma
 {
@@ -61,6 +61,11 @@ struct is_descriptor_step_array<std::array<descriptor_step<ExecutorImage>, StepC
 {
 };
 
+template<typename ExecutorImage, std::size_t StepCount>
+struct is_descriptor_step_array<fixed_descriptor_step_chain<ExecutorImage, StepCount>> : std::true_type
+{
+};
+
 template<typename T>
 struct is_descriptor_step_chain : std::false_type
 {
@@ -78,6 +83,11 @@ struct is_descriptor_steps<descriptor_step<ExecutorImage>[StepCount]> : std::tru
 
 template<typename ExecutorImage, std::size_t StepCount>
 struct is_descriptor_steps<std::array<descriptor_step<ExecutorImage>, StepCount>> : std::true_type
+{
+};
+
+template<typename ExecutorImage, std::size_t StepCount>
+struct is_descriptor_steps<fixed_descriptor_step_chain<ExecutorImage, StepCount>> : std::true_type
 {
 };
 
@@ -370,6 +380,24 @@ struct safe_descriptor_step<ExecutorImage, true>
 template<typename ExecutorImage>
 using safe_descriptor_step_t = typename safe_descriptor_step<ExecutorImage>::type;
 
+template<
+    typename ExecutorImage,
+    bool Supported = supported_descriptor_executor_image_v<std::remove_cvref_t<ExecutorImage>>
+>
+struct safe_executor_image
+{
+    using type = LLI__t;
+};
+
+template<typename ExecutorImage>
+struct safe_executor_image<ExecutorImage, true>
+{
+    using type = std::remove_cvref_t<ExecutorImage>;
+};
+
+template<typename ExecutorImage>
+using safe_executor_image_t = typename safe_executor_image<ExecutorImage>::type;
+
 constexpr bool valid_selector_ctr1(uint32_t ctr1)
 {
     return
@@ -395,7 +423,7 @@ template<
     typename ROOT
 >
 inline constexpr bool valid_descriptor_dispatch_layout_args_v =
-    is_finalized_lli_group_v<ROOT> &&
+    is_finalized_group_v<ROOT> &&
     ValidNodePosition<SelectorPosition, std::remove_cvref_t<ROOT>> &&
     ValidNodePosition<ExecutorPosition, std::remove_cvref_t<ROOT>> &&
     valid_descriptor_selector_position_v<SelectorPosition, std::remove_cvref_t<ROOT>> &&
@@ -466,7 +494,7 @@ private:
         supported_descriptor_executor_image_v<root_t>,
         missing_dispatch_root_arg_error<root_t>,
         std::conditional_t<
-            !is_finalized_lli_group_v<root_t>,
+            !is_finalized_group_v<root_t>,
             unfinalized_dispatch_root_error<>,
             void
         >

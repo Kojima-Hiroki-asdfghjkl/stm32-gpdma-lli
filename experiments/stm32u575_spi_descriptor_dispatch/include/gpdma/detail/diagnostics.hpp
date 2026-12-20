@@ -21,7 +21,7 @@ struct finalized_group_immutable_error
 {
     static_assert(
         Ok,
-        "finalized_lli_group cannot be modified, wired, appended, instantiated, or finalized again"
+        "finalized_group cannot be modified, wired, instantiated, or finalized again"
     );
 };
 
@@ -30,16 +30,7 @@ struct invalid_group_build_item_error
 {
     static_assert(
         Ok,
-        "make_lli_group arguments must be lli_list, unfinalized lli_group, jump, or end_node"
-    );
-};
-
-template<typename Item, bool Ok = false>
-struct invalid_append_wiring_rule_error
-{
-    static_assert(
-        Ok,
-        "append_lli_group trailing arguments must be jump or end_node wiring rules"
+        "make_group arguments must be list, unfinalized group, jump, or end_node"
     );
 };
 
@@ -48,7 +39,7 @@ struct empty_lli_group_build_error
 {
     static_assert(
         Ok,
-        "make_lli_group requires at least one lli_list or unfinalized lli_group"
+        "make_group requires at least one list or unfinalized group"
     );
 };
 
@@ -57,7 +48,7 @@ struct invalid_lli_chain_error
 {
     static_assert(
         Ok,
-        "make_list argument must be an LLI chain created by make_lli(...)"
+        "make_list argument must be a chain created by make_chain(...)"
     );
 };
 
@@ -121,15 +112,15 @@ struct chain_index_out_of_range_error
 template<typename Root, bool Ok = false>
 struct invalid_lli_root_error
 {
-    static_assert(Ok, "Argument must be a non-empty lli_group or finalized_lli_group");
+    static_assert(Ok, "Argument must be a non-empty group or finalized_group");
 };
 
 template<bool Ok = false>
-struct unfinalized_load_lli_error
+struct unfinalized_load_error
 {
     static_assert(
         Ok,
-        "load_lli requires a finalized_lli_group; call finalize_lli_group first"
+        "load requires a finalized_group; call finalize_group first"
     );
 };
 
@@ -138,7 +129,7 @@ struct unfinalized_dispatch_root_error
 {
     static_assert(
         Ok,
-        "descriptor_dispatch_layout requires a finalized_lli_group; call finalize_lli_group first"
+        "descriptor_dispatch_layout requires a finalized_group; call finalize_group first"
     );
 };
 
@@ -147,7 +138,7 @@ struct missing_dispatch_root_arg_error
 {
     static_assert(
         Ok,
-        "descriptor_dispatch_layout<Selector, Executor, ROOT> requires a finalized_lli_group as the 3rd argument"
+        "descriptor_dispatch_layout<Selector, Executor, ROOT> requires a finalized_group as the 3rd argument"
     );
 };
 

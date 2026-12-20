@@ -16,7 +16,7 @@ template<
     typename Chain,
     bool ExplicitEnd = false
 >
-struct lli_list
+struct list
 {
     using group_tag = GroupTag;
     using list_tag = ListTag;
@@ -187,7 +187,7 @@ template<
     typename Chain,
     bool ExplicitEnd
 >
-struct list_traits<lli_list<GroupTag, ListTag, Chain, ExplicitEnd>>
+struct list_traits<list<GroupTag, ListTag, Chain, ExplicitEnd>>
 {
     using group_tag = GroupTag;
     using list_tag = ListTag;
@@ -224,51 +224,51 @@ inline constexpr bool unique_group_list_tags_v =
 
 // 複数の名前付きListをhead/tailの入れ子で保持する。
 template<typename Rules, typename... LISTS>
-struct lli_group;
+struct group;
 
 template<typename... LISTS>
-struct finalized_lli_group;
+struct finalized_group;
 
 template<WiringRule... RULES>
-struct lli_group<wiring_rules<RULES...>>
+struct group<wiring_rules<RULES...>>
 {
     using rules_type = wiring_rules<RULES...>;
 };
 
 template<WiringRule... RULES, typename HEAD, typename... TAIL>
-struct lli_group<wiring_rules<RULES...>, HEAD, TAIL...>
+struct group<wiring_rules<RULES...>, HEAD, TAIL...>
 {
     using rules_type = wiring_rules<RULES...>;
 
     HEAD head;
-    lli_group<wiring_rules<>, TAIL...> tail;
+    group<wiring_rules<>, TAIL...> tail;
 };
 
 template<typename Rules>
-constexpr auto make_raw_lli_group()
+constexpr auto make_raw_group()
 {
-    return lli_group<Rules>{};
+    return group<Rules>{};
 }
 
 template<typename Rules, typename HEAD, typename... TAIL>
-constexpr auto make_raw_lli_group(const HEAD& head, const TAIL&... tail)
+constexpr auto make_raw_group(const HEAD& head, const TAIL&... tail)
 {
-    return lli_group<Rules, HEAD, TAIL...>{
+    return group<Rules, HEAD, TAIL...>{
         head,
-        make_raw_lli_group<wiring_rules<>>(tail...)
+        make_raw_group<wiring_rules<>>(tail...)
     };
 }
 
 template<typename... LISTS>
-struct finalized_lli_group
+struct finalized_group
 {
-    using base_type = lli_group<wiring_rules<>, LISTS...>;
+    using base_type = group<wiring_rules<>, LISTS...>;
 
     base_type root;
 
-    constexpr finalized_lli_group() = default;
+    constexpr finalized_group() = default;
 
-    constexpr explicit finalized_lli_group(const base_type& value)
+    constexpr explicit finalized_group(const base_type& value)
         : root(value)
     {
     }
@@ -292,23 +292,23 @@ struct group_traits
 };
 
 template<WiringRule... RULES>
-struct group_traits<lli_group<wiring_rules<RULES...>>>
+struct group_traits<group<wiring_rules<RULES...>>>
 {
     static constexpr std::size_t chain_count = 0;
 };
 
 template<WiringRule... RULES, typename HEAD, typename... TAIL>
-struct group_traits<lli_group<wiring_rules<RULES...>, HEAD, TAIL...>>
+struct group_traits<group<wiring_rules<RULES...>, HEAD, TAIL...>>
 {
     static constexpr std::size_t chain_count =
-        1 + group_traits<lli_group<wiring_rules<>, TAIL...>>::chain_count;
+        1 + group_traits<group<wiring_rules<>, TAIL...>>::chain_count;
 
-    using tail_type = lli_group<wiring_rules<>, TAIL...>;
+    using tail_type = group<wiring_rules<>, TAIL...>;
 };
 
 template<typename... LISTS>
-struct group_traits<finalized_lli_group<LISTS...>>
-    : group_traits<lli_group<wiring_rules<>, LISTS...>>
+struct group_traits<finalized_group<LISTS...>>
+    : group_traits<group<wiring_rules<>, LISTS...>>
 {
 };
 
@@ -317,21 +317,21 @@ template<std::size_t Index, typename GROUP>
 struct group_chain_type;
 
 template<WiringRule... RULES, typename HEAD, typename... TAIL>
-struct group_chain_type<0, lli_group<wiring_rules<RULES...>, HEAD, TAIL...>>
+struct group_chain_type<0, group<wiring_rules<RULES...>, HEAD, TAIL...>>
 {
     using type = typename list_traits<HEAD>::chain_type;
 };
 
 template<std::size_t Index, WiringRule... RULES, typename HEAD, typename... TAIL>
     requires (Index > 0)
-struct group_chain_type<Index, lli_group<wiring_rules<RULES...>, HEAD, TAIL...>>
-    : group_chain_type<Index - 1, lli_group<wiring_rules<>, TAIL...>>
+struct group_chain_type<Index, group<wiring_rules<RULES...>, HEAD, TAIL...>>
+    : group_chain_type<Index - 1, group<wiring_rules<>, TAIL...>>
 {
 };
 
 template<std::size_t Index, typename... LISTS>
-struct group_chain_type<Index, finalized_lli_group<LISTS...>>
-    : group_chain_type<Index, lli_group<wiring_rules<>, LISTS...>>
+struct group_chain_type<Index, finalized_group<LISTS...>>
+    : group_chain_type<Index, group<wiring_rules<>, LISTS...>>
 {
 };
 
@@ -357,7 +357,7 @@ struct list_tail_node_index<true, ChainIndex, GROUP>
 // 指定したチェーンの実体をROOTから取得する。
 template<std::size_t Index, WiringRule... RULES, typename HEAD, typename... TAIL>
 constexpr decltype(auto) group_chain_at(
-    lli_group<wiring_rules<RULES...>, HEAD, TAIL...>& group
+    group<wiring_rules<RULES...>, HEAD, TAIL...>& group
 )
 {
     if constexpr (Index == 0)
@@ -372,7 +372,7 @@ constexpr decltype(auto) group_chain_at(
 
 template<std::size_t Index, WiringRule... RULES, typename HEAD, typename... TAIL>
 constexpr decltype(auto) group_chain_at(
-    const lli_group<wiring_rules<RULES...>, HEAD, TAIL...>& group
+    const group<wiring_rules<RULES...>, HEAD, TAIL...>& group
 )
 {
     if constexpr (Index == 0)
@@ -387,7 +387,7 @@ constexpr decltype(auto) group_chain_at(
 
 template<std::size_t Index, typename... LISTS>
 constexpr decltype(auto) group_chain_at(
-    finalized_lli_group<LISTS...>& group
+    finalized_group<LISTS...>& group
 )
 {
     return group_chain_at<Index>(group.root);
@@ -395,7 +395,7 @@ constexpr decltype(auto) group_chain_at(
 
 template<std::size_t Index, typename... LISTS>
 constexpr decltype(auto) group_chain_at(
-    const finalized_lli_group<LISTS...>& group
+    const finalized_group<LISTS...>& group
 )
 {
     return group_chain_at<Index>(group.root);
@@ -409,9 +409,9 @@ struct mutable_group_type
 };
 
 template<typename... LISTS>
-struct mutable_group_type<finalized_lli_group<LISTS...>>
+struct mutable_group_type<finalized_group<LISTS...>>
 {
-    using type = lli_group<wiring_rules<>, LISTS...>;
+    using type = group<wiring_rules<>, LISTS...>;
 };
 
 template<typename GROUP>
