@@ -1,5 +1,7 @@
 # STM32 GPDMA LLI Library (`v2.0.0`)
 
+[![CI](https://github.com/Kojima-Hiroki-asdfghjkl/stm32-gpdma-lli/actions/workflows/ci.yml/badge.svg)](https://github.com/Kojima-Hiroki-asdfghjkl/stm32-gpdma-lli/actions/workflows/ci.yml)
+
 [English](README.en.md) | 日本語
 
 STM32 GPDMA のリンクドリスト（LLI）を **C++20 の `consteval` / `constexpr` と型システムで静的に構築・検証し、ELF リロケーションでアドレス解決まで完結させるベアメタル向けヘッダオンリーライブラリ** です。
@@ -514,6 +516,7 @@ ASSERT(((_sram2_end - _sram2_start) & 3) == 0, "Error: .SRAM2 size must be 4-byt
 - 全 18 ヘッダ単体自己完結検査（`-Wall -Wextra -Wpedantic -Werror`）
 - ARM Cortex-M33 実リンク ELF レイアウト・リロケーション・`_GLOBAL__sub_I_*` 不在検証（`-O0`/`-Og`/`-O2`/`-O3`/`-Os`/`-O2 -flto`/`-Os -flto` の 7 構成）
 - Clang 19 C++20 pedantic 互換検査
+- GitHub Actions CI（`arm-none-eabi` / `host-gcc-m32` / `host-clang-m32` の 3 ジョブ）で全 CTest および `examples/constexpr_example.cpp` 構文検査を自動実行
 
 ---
 

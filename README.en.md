@@ -1,5 +1,7 @@
 # STM32 GPDMA LLI Library (`v2.0.0`)
 
+[![CI](https://github.com/Kojima-Hiroki-asdfghjkl/stm32-gpdma-lli/actions/workflows/ci.yml/badge.svg)](https://github.com/Kojima-Hiroki-asdfghjkl/stm32-gpdma-lli/actions/workflows/ci.yml)
+
 English | [日本語](README.md)
 
 A bare-metal, header-only **C++20 library** that builds and validates STM32 GPDMA Linked-List Items (LLIs) at compile time using `consteval` / `constexpr` and the type system, resolving addresses via ELF relocation.
@@ -512,6 +514,7 @@ Key changes since `v2.0.0-rc.1`:
 - Standalone self-contained check for all 18 headers (`-Wall -Wextra -Wpedantic -Werror`)
 - Linked ARM Cortex-M33 ELF layout, relocation, and zero-`_GLOBAL__sub_I_*` checks across 7 optimization/LTO configs (`-O0`/`-Og`/`-O2`/`-O3`/`-Os`/`-O2 -flto`/`-Os -flto`)
 - Clang 19 C++20 pedantic compatibility check
+- Automated via GitHub Actions CI across 3 jobs (`arm-none-eabi`, `host-gcc-m32`, `host-clang-m32`), running all CTest cases and `examples/constexpr_example.cpp` syntax check
 
 ---
 
