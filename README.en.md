@@ -92,7 +92,7 @@ include(FetchContent)
 
 FetchContent_Declare(
     stm32_gpdma_lli
-    GIT_REPOSITORY https://github.com/Kojima-Hiroki-asdfghjkl/stm32u5-gpdma-lli.git
+    GIT_REPOSITORY https://github.com/Kojima-Hiroki-asdfghjkl/stm32-gpdma-lli.git
     GIT_TAG v2.0.0
 )
 FetchContent_MakeAvailable(stm32_gpdma_lli)
@@ -105,7 +105,7 @@ target_link_libraries(your_firmware PRIVATE
 ### Using `add_subdirectory`
 
 ```cmake
-add_subdirectory(external/stm32u5-gpdma-lli)
+add_subdirectory(external/stm32-gpdma-lli)
 
 target_link_libraries(your_firmware PRIVATE
     stm32_gpdma_lli::stm32_gpdma_lli
