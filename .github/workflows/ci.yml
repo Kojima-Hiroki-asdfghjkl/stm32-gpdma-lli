@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  arm-none-eabi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ARM GCC toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi cmake ninja-build
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-arm -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Generic \
+            -DCMAKE_CXX_COMPILER=arm-none-eabi-g++ \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DSTM32_GPDMA_LLI_BUILD_TESTS=ON \
+            -DSTM32_GPDMA_LLI_TEST_EXTRA_CXX_FLAGS="-mcpu=cortex-m33 -mfpu=fpv5-sp-d16 -mfloat-abi=hard"
+
+      - name: Run CTest suite
+        run: ctest --test-dir build-arm --output-on-failure
+
+      - name: Syntax-check constexpr_example.cpp
+        run: |
+          arm-none-eabi-g++ -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -Wpedantic -Werror \
+            -mcpu=cortex-m33 -mfpu=fpv5-sp-d16 -mfloat-abi=hard \
+            -fsyntax-only -Iinclude examples/constexpr_example.cpp
+
+  host-gcc-m32:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host 32-bit GCC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-multilib cmake ninja-build
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-gcc-m32 -G Ninja \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DSTM32_GPDMA_LLI_BUILD_TESTS=ON \
+            -DSTM32_GPDMA_LLI_TEST_EXTRA_CXX_FLAGS="-m32"
+
+      - name: Run CTest suite
+        run: ctest --test-dir build-gcc-m32 --output-on-failure
+
+      - name: Syntax-check constexpr_example.cpp
+        run: |
+          g++ -m32 -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -Wpedantic -Werror \
+            -fsyntax-only -Iinclude examples/constexpr_example.cpp
+
+  host-clang-m32:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang and 32-bit libstdc++
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang g++-multilib cmake ninja-build
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-clang-m32 -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DSTM32_GPDMA_LLI_BUILD_TESTS=ON \
+            -DSTM32_GPDMA_LLI_TEST_EXTRA_CXX_FLAGS="-m32"
+
+      - name: Run CTest suite
+        run: ctest --test-dir build-clang-m32 --output-on-failure
+
+      - name: Syntax-check constexpr_example.cpp
+        run: |
+          clang++ -m32 -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -Wpedantic -Werror \
+            -fsyntax-only -Iinclude examples/constexpr_example.cpp

@@ -1,632 +1,531 @@
-# STM32U5 GPDMA LLI Library
+# STM32 GPDMA LLI Library (`v2.0.0`)
 
-[English](README.en.md) | [日本語](README.md)
+English | [日本語](README.md)
+
+A bare-metal, header-only **C++20 library** that builds and validates STM32 GPDMA Linked-List Items (LLIs) at compile time using `consteval` / `constexpr` and the type system, resolving addresses via ELF relocation.
 
 ## About This Project
 
-This C++20 library builds STM32U575 GPDMA linked lists using `constexpr` and
-the type system.
+Rather than starting out as a general-purpose framework, this library grew out of real development needs: making error-prone manual LLI construction safe, supporting heterogeneous LLIs and loops, and moving construction and verification to compile time. It continues to be used in the author's own projects.
 
-It did not start as a general-purpose library project. It began as a practical
-effort to use STM32U575 GPDMA, safely combine heterogeneous LLIs, build loops,
-and move list construction and validation to compile time. Manual linked-list
-construction can be error-prone; this library grew from solving that problem
-and continues to be developed for use in the author's own projects.
+- **No STM32 HAL / LL dependency**: Operates directly on GPDMA registers (channel setup/enable and peripheral control remain the application's responsibility).
+- **Compile-time topology verification**: Construction, wiring, and finalization APIs are `consteval`-only; there is no runtime `__builtin_trap()` path.
+- **Zero dynamic initializers**: Using `constinit` and ELF relocations produces ROM load images with zero `_GLOBAL__sub_I_*` static constructors.
+- **Self-modifying Descriptor Dispatcher**: Supports Mode A (fixed-slot array) and Mode B (variable-size packed chain) for CPU-free transfer switching and dynamic dispatch.
+- **Hardware-verified MCUs**: **STM32U575** (Cortex-M33), **STM32H7S3** (Cortex-M7).
+- **Development**: Designed and hardware-verified by the author, with much of the C++20 implementation built in collaboration with AI (see [Development & AI Usage](#development--ai-usage)).
 
-## What Problem Does This Solve?
+## What This Library Solves
 
-Manually building GPDMA linked lists requires correct CLLR generation,
-ROOT-relative offset calculation, placement and alignment management, and
-link validation. This library automates those tasks and enables compile-time
-validation while preserving direct control of the DMA registers.
+It moves error-prone `CLLR` generation, intra-ROOT offset calculation, alignment management, and link/setting consistency checks to compile time while preserving full register-level control over GPDMA.
 
-## Contents
+## Table of Contents
 
-- [What Problem Does This Solve?](#what-problem-does-this-solve)
-- [Current Scope](#current-scope)
-- [Recommended Construction Order](#recommended-construction-order)
-- [Bare-Metal Design Philosophy](#bare-metal-design-philosophy)
-  - [Design Goals](#design-goals)
-  - [Runtime Behaviour](#runtime-behaviour)
-- [CLLR.LA: Hardware Investigation and Design Rationale](#cllrla-hardware-investigation-and-design-rationale)
-- [Verified Behaviour](#verified-behaviour)
-- [Hardware Example: GPIO Looping DMA](#hardware-example-gpio-looping-dma)
-- [What `validate_root()` Verifies](#what-validate_root-verifies)
-- [Project Status](#project-status)
-- [How It Works](#how-it-works)
+- [Design Principles](#design-principles)
+- [Scope & Responsibilities](#scope--responsibilities)
 - [Requirements](#requirements)
-- [Basic Example](#basic-example)
-- [API Responsibilities](#api-responsibilities)
-  - [Responsibilities of This Library](#responsibilities-of-this-library)
-  - [Responsibilities Left to the Application](#responsibilities-left-to-the-application)
-- [LLI Placement and DMA Start](#lli-placement-and-dma-start)
-  - [ROOT and the CLBAR Address Space](#root-and-the-clbar-address-space)
-- [What `validate_root()` Checks](#what-validate_root-checks)
-- [Validation Status and Limitations](#validation-status-and-limitations)
-  - [Example of Generated Runtime Code](#example-of-generated-runtime-code)
-- [Compile-Only Example](#compile-only-example)
+- [Integration (CMake)](#integration-cmake)
+- [Header Layout](#header-layout)
+- [Core Model & Address Idioms](#core-model--address-idioms)
+- [Quick Start](#quick-start)
+- [API Quick Reference](#api-quick-reference)
+- [Descriptor Dispatcher (Mode A / Mode B)](#descriptor-dispatcher-mode-a--mode-b)
+- [Placement Rules (64 KiB Alignment, Flash vs SRAM, Cortex-M7 Cache)](#placement-rules-64-kib-alignment-flash-vs-sram-cortex-m7-cache)
+- [Examples (`examples/`)](#examples-examples)
+- [Generated Code & ELF Excerpt](#generated-code--elf-excerpt)
+- [Migration Guide (`v1.1.0` → `v2.0.0`)](#migration-guide-v110--v200)
+- [Verification Status](#verification-status)
+- [Development & AI Usage](#development--ai-usage)
 - [License Scope](#license-scope)
-- [Development Acknowledgment](#development-acknowledgment)
-- [Possible Future Extensions](#possible-future-extensions)
 
-## Current Scope
+---
 
-The current public API includes:
+## Design Principles
 
-- `make_lli()`
-- `make_lli_group()`
-- `patch_jump()`
-- `node_at<>`
-- `validate_root()`
-- `load_lli()`
+This library is built around the following design principles:
 
-The library supports heterogeneous LLIs, constexpr LLI and link generation,
-multiple chains, and loops. LLI construction, link editing, and ROOT validation
-can be evaluated as constant expressions. At runtime, `load_lli()` writes the
-ROOT address to CLBAR and the selected node's precomputed link information to
-CLLR on a stopped DMA channel. Channel stopping and enabling are controlled by
-the caller, while 64 KiB ROOT placement is managed by the linker script.
+- **Compile-time construction and verification**: LLI layout, wiring, offsets, and register settings are checked via C++20 types and `consteval`, with no runtime topology builder or fallback path.
+- **Static initialization & ELF relocation**: `constinit` and pointer union members delegate address resolution to the linker, emitting zero static constructors (`_GLOBAL__sub_I_*`).
+- **Minimal runtime overhead**: Starting a static sequence only requires `load()` and enabling the DMA channel (lightweight link-patching APIs such as `connect_selector()` and `set_next()` are provided only when dynamic switching is needed).
 
-### Recommended Construction Order
+> Copying a finalized `.SRAM2` load image from Flash to SRAM during startup is identical to standard `.data` initialization ("placing a pre-built binary image") and is distinct from constructing a node graph at runtime.
 
-Links are patched after the ROOT is created. Use this order:
+---
 
-1. Define chains with `make_lli()`.
-2. Create the ROOT with `make_lli_group()`, which generates the initial linear links.
-3. Change selected targets with `patch_jump()` as needed.
-4. Validate the link structure with `validate_root(ROOT)`.
+## Scope & Responsibilities
 
-The recommended usage is to define ROOT as a `constexpr` object and validate
-it at compile time with `static_assert(validate_root(ROOT))`.
+This library scopes itself strictly to **static LLI construction, validation, and loading**. DMA channel and peripheral lifecycle management remain the application's responsibility.
 
-## Bare-Metal Design Philosophy
+| Library Responsibilities | Application Responsibilities (Out of Scope) |
+|---|---|
+| Static construction of LLI / Chain / Group / finalized ROOT | DMA channel init, start (`CCR.EN`), stop, reset, and ensuring `CCR.EN == 0` before `load()` |
+| `CLLR` generation and static offset/link resolution | Peripheral setup (SPI / TIM / GPIO, etc.), DMA request line (`CTR2.REQSEL`), transfer widths, and triggers |
+| Compile-time link and setting checks via `gpdma::check::*` | `RCC` clock enable, `SECCFGR` / `PRIVCFGR` setup, completion/error handling (`IDLEF` / `DTEF` / `ULEF` / `USEF`), and NVIC |
+| Loading `CLBAR` / `CLLR` via `load<Entry>()` | 64 KiB-aligned linker sections (`.ld`) and startup ROM → SRAM copy (`Reset_Handler`) |
+| Descriptor Dispatcher construction & predefined link switching (`connect_selector` / `set_next` / `set_end`) | Buffer lifetime management, DMA-accessible memory placement (avoiding DTCM/ITCM on Cortex-M7), and D-Cache coherency |
+| — | Selecting a 2D-capable GPDMA channel when `check::uses_2d() == true` |
+| — | Ensuring runtime `LLIn+1` (`UB1 = 1`) has `CBR1.BNDT > 0` (RM0456 `USEF` rule) |
 
-This library targets bare-metal use of the STM32U5 GPDMA registers. It does not
-depend on STM32 HAL DMA APIs or STM32 LL DMA APIs. DMA request/trigger sources
-and peripheral configuration remain the application's responsibility,
-including channel configuration, request sources, priorities, and triggers.
-The library does not hide GPDMA features behind an abstraction: users retain
-direct control of LLI register fields such as CTR1/2/3 and CBR1/2.
+> **Build-time `BNDT == 0` vs runtime requirement**: `check::settings()` allows `CBR1.BNDT == 0` at build time for runtime-patched placeholders (such as `make_dispatch_pair()`'s initial executor). At runtime, however, every linked-list item (`LLIn+1`, `UB1 = 1`) must have **`CBR1.BNDT > 0`** (per RM0456, loading an LLI with `UB1 = 1` and `BNDT == 0` triggers `USEF`; null transfers with `BNDT == 0` are only permitted in initial channel register file LLI0 before `CCR.EN`).
 
-### Design Goals
-
-- Build LLI structures at compile time
-- Validate link structures at compile time
-- Minimize runtime LLI loading overhead
-- Support heterogeneous LLI chains
-- Build cyclic links with `patch_jump()`
-
-### Runtime Behaviour
-
-LLI construction, offset calculation, link generation, and structural
-validation are performed at compile time whenever possible. At runtime,
-`load_lli()` configures CLBAR and CLLR on a stopped DMA channel. Enabling
-the DMA channel remains the caller's responsibility. For an example of the
-generated machine code under a specific build configuration, see
-[Example of Generated Runtime Code](#example-of-generated-runtime-code).
-
-## CLLR.LA: Hardware Investigation and Design Rationale
-
-The initial design treated `CLLR.LA` as an offset relative to the current LLI
-and generated it from the structure offset to the next node. In a simple
-linear chain, this produced the same link delta for every node. The STM32U5
-reference manual also allowed an interpretation in which the next address is
-based on `CLBAR`, so the addressing rule was checked on real STM32U575 hardware
-using manually constructed LLIs.
-
-LLIs placed at ROOT-relative offsets `0x18`, `0x30`, and `0x48` executed as a
-linear chain when their CLLRs used those offsets. Changing links to form
-`B -> D` and `D -> C` also produced the expected loop. This result is
-consistent with `CLBAR + LA`, not `Current LLI + LA`. The library therefore
-generates `CLLR.LA` as an offset from the beginning of the ROOT.
-
-The API responsibilities follow this result: `make_lli()` defines a chain
-without generating CLLR values; `make_lli_group()` builds the ROOT and
-generates links using each node's actual position; `fixup_chain()` writes
-CLLR values using ROOT-relative offsets; and `patch_jump()` changes selected
-link targets.
-
-## Verified Behaviour
-
-Hardware verification was performed by directly configuring the STM32U575
-registers, without STM32 HAL DMA or LL DMA APIs. The following behaviour was
-verified:
-
-- CLLR.LA is an offset from CLBAR, not relative to the current LLI address
-- Automatic CLLR generation based on the LLI layout within a ROOT
-- Construction and execution of chains containing heterogeneous LLIs
-- Generation of loop links with `patch_jump()` and their execution by DMA
-
-## Hardware Example: GPIO Looping DMA
-
-On STM32U575, GPIO writes were described as LLIs and the link targets were
-configured to create this DMA flow. After DMA starts, it executes 0 -> 1 -> 2,
-then repeats the loop body 2 -> 3 -> 2 ...:
-
-```text
-0: PC7 HIGH
-  -> 1: PC7 LOW
-  -> 2: PD11 HIGH
-  -> 3: PD11 LOW
-  -> 2 -> 3 -> 2 ...
-```
-
-The ROOT construction below uses application-specific GPIO values, addresses,
-and a `make_gpio_write()` helper. That helper is not part of this library; it
-is a transfer-descriptor helper defined by the application for its device
-configuration.
-
-This example passes one chain to `make_lli_group()`, so its chain index is
-`0`. Node indices within that chain are zero-based and follow the order passed
-to `make_lli()`. Thus, `node_at<0, 3>` selects the fourth LLI (node 3, PD11
-LOW), and `node_at<0, 2>` selects the third LLI (node 2, PD11 HIGH). The
-generated links are initially `0 -> 1 -> 2 -> 3`; changing the final link to
-`3 -> 2` creates the loop.
-
-```cpp
-struct LLI_12BSD_DMA_t
-{
-    uint32_t CTR1;
-    uint32_t CTR2;
-    uint32_t CBR1;
-    const uint32_t* CSAR;
-    uint32_t CDAR;
-    uint32_t CLLR;
-};
-
-static_assert(sizeof(void*) == sizeof(uint32_t));
-static_assert(sizeof(LLI_12BSD_DMA_t) == sizeof(LLI_12BSD_t));
-static_assert(offsetof(LLI_12BSD_DMA_t, CLLR) == offsetof(LLI_12BSD_t, CLLR));
-
-constexpr LLI_12BSD_DMA_t make_gpio_write(
-    const uint32_t& value,
-    uint32_t destination
-)
-{
-    return {
-        .CTR1 = 0x0002'4002,
-        .CTR2 = 0x010B'0200,
-        .CBR1 = 4,
-        .CSAR = &value,
-        .CDAR = destination,
-        .CLLR = 0
-    };
-}
-
-[[gnu::used]]
-[[gnu::section(".lli_data_0")]]
-constexpr auto ROOT = [] {
-    auto root = make_lli_group(
-        make_lli(
-            make_gpio_write(GPIO_HIGH_C, GPIOC_BSRR_ADDRESS), //0
-            make_gpio_write(GPIO_LOW_C, GPIOC_BSRR_ADDRESS),  //1
-            make_gpio_write(GPIO_HIGH_D, GPIOD_BSRR_ADDRESS), //2
-            make_gpio_write(GPIO_LOW_D, GPIOD_BSRR_ADDRESS)   //3
-        )
-    );
-
-    patch_jump<node_at<0, 3>, node_at<0, 2>>(root); // 3 -> 2
-    return root;
-}();
-
-static_assert(validate_root(ROOT));
-```
-
-The attributes on this ROOT declaration are GNU toolchain extensions.
-`[[gnu::used]]` tells the compiler to emit the variable; it does not determine
-its placement or guarantee alignment. `[[gnu::section(".lli_data_0")]]` puts
-the ROOT in a named input section, while the linker script determines its
-final address. On the linker side, `KEEP()` prevents matching sections from
-being removed, and `ALIGN(0x10000)` aligns the output section's start. To
-ensure the ROOT itself starts at that boundary, keep only that ROOT in its
-dedicated input section and verify its address in the linker map.
-
-In this example, `CSAR` holds the address of the value passed to
-`make_gpio_write()`. The referenced object must remain alive throughout the
-DMA transfer and reside in memory accessible to the GPDMA. Do not point it at
-a stack temporary or an object whose lifetime ends before the DMA finishes.
-Also ensure that the `CDAR` destination is valid for the device and DMA
-configuration.
-
-Configure the request/trigger source, stop the DMA channel, load the first node
-in the ROOT, and then enable the channel explicitly:
-
-```cpp
-dma.CCR &= ~0x0000'0001U;
-load_lli<node_at<0, 0>>(dma, ROOT);
-dma.CCR |= 0x0000'0001U;
-```
-
-`load_lli()` does not stop or enable the channel. Call it while the channel is
-stopped because CLBAR and CLLR are locked while `CCR.EN == 1`.
-
-The GPIO initialization waveform visible at the beginning of the logic
-analyzer capture occurs before DMA starts; it is not generated by an LLI. After
-the caller enables the channel, DMA executes LLIs 0 -> 1 -> 2, then follows the
-links to repeat nodes 2 and 3. The CPU does not need to update the next node
-after each LLI.
-
-For this test, a timer configured with a 1 ms period was used as the DMA trigger.
-
-![Logic analyzer capture of the DMA loop, verified on STM32U575](docs/logic_analyzer.png)
-
-*Verified on STM32U575. After the initial GPIO setup waveform, DMA starts and executes 0 -> 1 -> 2, then repeats the loop body 2 -> 3 -> 2 ... .*
-
-## What `validate_root()` Verifies
-
-`validate_root()` checks that links target existing LLIs within the ROOT and
-that offsets, alignment, and CLLR values are structurally valid. Links changed
-with `patch_jump()` are also checked.
-
-It does not guarantee successful DMA execution, peripheral configuration,
-ROOT placement or DMA memory accessibility, intended state transitions,
-reachability, or the absence of dead nodes. Verify those through hardware
-testing or separate validation mechanisms. See
-[`What validate_root() Checks`](#what-validate_root-checks) for details.
-
-## Project Status
-
-**v1.0**
-
-The current core feature set has been implemented, and the target behavior has
-been verified on STM32U575 hardware. "Complete" here means the current core
-scope has reached a release point, not that no further improvements are
-possible. Future work will continue with additional features, stronger
-validation, and documentation.
-
-## How It Works
-
-```mermaid
-flowchart TD
-    A["Describe the LLI types and transfer settings"] --> B["make_lli()<br/>Define a heterogeneous LLI chain"]
-    B --> C["make_lli_group()<br/>Generate the initial links from the ROOT layout"]
-    C --> D["patch_jump()<br/>Modify selected link targets"]
-    D --> E["static_assert(validate_root(ROOT))<br/>Validate the link structure at compile time"]
-    E --> F["Linker<br/>Place the ROOT in a dedicated section aligned to a 64 KiB boundary"]
-
-    F --> G["load_lli<node_at<...>>()<br/>Configure CLBAR / CLLR on a stopped channel"]
-    G --> H["The caller enables the channel"]
-
-    H --> I["Fetch the starting LLI"]
-    I --> J["Load the LLI update fields<br/>including request and trigger settings"]
-    J --> K["Wait for the configured request or trigger"]
-    K --> L["Execute the transfer"]
-    L --> M{"Next link"}
-    M -->|"Link target exists"| N["Fetch the next LLI"]
-    N --> J
-    M -->|"End of link chain"| O["End of list"]
-```
-
-Each LLI can update not only the transfer settings, but also the DMA request line and trigger conditions. As a result, the sequence can switch between different peripheral requests and timer triggers as it advances through the links. This makes it possible to construct event-driven transfer sequences that behave like state machines rather than simple lists of memory transfers. Once the channel has been enabled, the GPDMA can wait for requests or triggers, execute transfers, and follow links without continuous CPU intervention, according to the configuration of each LLI.
-
-The LLI contents and link targets are generated at build time. At runtime, `load_lli()` configures CLBAR and CLLR for the selected starting LLI on a stopped DMA channel. The application remains responsible for configuring the DMA request lines and trigger conditions, and for enabling the channel.
+---
 
 ## Requirements
 
-- A C++20-compatible compiler (`concepts` and `consteval` are used)
-- STM32U575 is the current development and hardware-verification target
-- STM32 device headers and GPDMA register definitions
-- A linker configuration that places each ROOT at a 64 KiB CLBAR boundary
-- Each ROOT must fit within 64 KiB
+- C++20 compiler (`concepts`, `consteval`, `constinit`)
+- 32-bit address space (`sizeof(void*) == 4`, STM32 Cortex-M)
+- CMake 3.22+ (when consuming as a CMake target)
+- Bare-metal project (no HAL / LL DMA dependency)
+- Each finalized ROOT must fit within **64 KiB** (`CLBAR` window limit)
+- Verified compilers: `arm-none-eabi-g++` / GCC / Clang (`IAR` / `MSVC`, etc. are untested)
 
-Other STM32 devices with a compatible GPDMA linked-list architecture may work,
-but have not been verified. Operation on other STM32 families is not
-guaranteed.
+---
 
-HAL DMA and LL DMA APIs are not required.
+## Integration (CMake)
 
-The sample was compile-tested with GNU Arm Embedded Toolchain 14.3.1. Other GCC
-and Clang versions should be checked for their C++20 support.
+This library provides the header-only `INTERFACE` target `stm32_gpdma_lli::stm32_gpdma_lli`.
 
-The library headers are [`include/gpdma_lli.hpp`](include/gpdma_lli.hpp) and
-[`include/gpdma_lli_t.hpp`](include/gpdma_lli_t.hpp). The latter defines the LLI
-register-layout types.
+### Using `FetchContent`
 
-## Basic Example
+```cmake
+include(FetchContent)
+
+FetchContent_Declare(
+    stm32_gpdma_lli
+    GIT_REPOSITORY https://github.com/Kojima-Hiroki-asdfghjkl/stm32u5-gpdma-lli.git
+    GIT_TAG v2.0.0
+)
+FetchContent_MakeAvailable(stm32_gpdma_lli)
+
+target_link_libraries(your_firmware PRIVATE
+    stm32_gpdma_lli::stm32_gpdma_lli
+)
+```
+
+### Using `add_subdirectory`
+
+```cmake
+add_subdirectory(external/stm32u5-gpdma-lli)
+
+target_link_libraries(your_firmware PRIVATE
+    stm32_gpdma_lli::stm32_gpdma_lli
+)
+```
+
+When included as a subproject, `STM32_GPDMA_LLI_BUILD_TESTS` defaults to `OFF`.
+
+### Running Tests
+
+```bash
+# ARM GCC cross-compile test suite
+cmake -S . -B build-arm -G Ninja \
+  -DCMAKE_SYSTEM_NAME=Generic \
+  -DCMAKE_CXX_COMPILER=arm-none-eabi-g++ \
+  -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+  -DSTM32_GPDMA_LLI_BUILD_TESTS=ON \
+  -DSTM32_GPDMA_LLI_TEST_EXTRA_CXX_FLAGS="-mcpu=cortex-m33 -mfpu=fpv5-sp-d16 -mfloat-abi=hard"
+ctest --test-dir build-arm --output-on-failure
+```
+
+On a host 32-bit multilib toolchain, pass `-DSTM32_GPDMA_LLI_TEST_EXTRA_CXX_FLAGS="-m32"`.
+
+---
+
+## Header Layout
+
+All public types, concepts, and functions live in `namespace gpdma`, and static validation free functions live in `namespace gpdma::check`. Internal helpers are isolated in `namespace gpdma::detail` and must not be included directly.
+
+- **Umbrella header**: `include/gpdma_lli.hpp`
+- **Public modules (`include/gpdma/`)**:
+  - `lli_t.hpp` / `registers.hpp` / `chain.hpp` / `types.hpp` / `group.hpp` / `check.hpp` / `step.hpp` / `dispatch.hpp` / `loader.hpp`
+- **Internal implementation (`include/gpdma/detail/`, do not include directly)**:
+  - `diagnostics.hpp` / `layout_traits.hpp` / `step_nodes.hpp` / `group_meta.hpp` / `group_wiring.hpp` / `check_impl.hpp` / `dispatch_meta.hpp` / `dispatch_impl.hpp`
+
+---
+
+## Core Model & Address Idioms
+
+```text
+Group (group: composable / unfinalized ROOT, finalized_group: finalized ROOT)
+└─ List  [tags: GroupTag, ListTag]
+   └─ Node  (Chain: sequence of GPDMA LLI register images)
+```
+
+| Concept | Meaning | Stored in ROOT at runtime |
+|---|---|---|
+| Node | Single GPDMA LLI register image | Node bytes only |
+| Chain | Physical node sequence created by `make_chain()` | Nodes only |
+| List | Chain tagged with `GroupTag` and `ListTag` | Chain only |
+| Group / ROOT | Flattened LLI image (`group` / `finalized_group`) | Chains only |
+
+### `LLI_*` / `DESC_*` Naming Convention
+
+Each struct suffix encodes the included GPDMA registers:
+
+- `1` = `CTR1`, `2` = `CTR2`, `B` = `CBR1`, `S` = `CSAR`, `D` = `CDAR`, `3` = `CTR3`, `B2` = `CBR2`
+- `LLI_*`: Standard hardware LLI struct with trailing `CLLR` (e.g., `LLI_12BSD_t`, `LLI_12BSD_3B2_t`)
+- `DESC_*`: Descriptor Dispatcher update payload without `CLLR` (e.g., `DESC_12BS_t`)
+
+### Recommended Address Idioms
+
+Every `LLI_*` / `DESC_*` struct with `CSAR` / `CDAR` exposes anonymous unions:
+
+- `CSAR`: `uint32_t CSAR;` / `const volatile void* CSAR_pointer;`
+- `CDAR`: `uint32_t CDAR;` / `volatile void* CDAR_pointer;`
+
+```cpp
+constexpr gpdma::LLI_12BSD_t node = {
+    .CTR1 = 0x0002'4002UL,
+    .CTR2 = 0x0000'0200UL,
+    .CBR1 = 4UL,
+    // 1. Use pointer members for static/RAM/volatile objects
+    .CSAR_pointer = &source_value,
+    // 2. Use integer members + offsetof for constexpr peripheral register addresses
+    .CDAR = GPIOC_BASE + offsetof(GPIO_TypeDef, BSRR)
+};
+```
+
+> `CSAR_pointer` / `CDAR_pointer` accept `volatile`-qualified pointers without casts. CMSIS macros like `GPIOC->BSRR` expand to `reinterpret_cast`, which is not valid in `constexpr`, so use `PERIPH_BASE + offsetof(...)` for peripheral registers.
+
+---
+
+## Quick Start
+
+A minimal sequence that runs a one-shot initialization (`Init`: nodes `0 → 1`), automatically links into a loop body (`Loop`: nodes `2 → 3`), and uses `jump` to repeat `2 → 3 → 2 → ...`:
 
 ```cpp
 #include "gpdma_lli.hpp"
 
-constexpr auto SPI = make_lli(
-    LLI_12BSD_t{},
-    LLI_1BSD_t{},
-    LLI_2D_t{}
+struct AppGroup;
+struct Init;
+struct Loop;
+
+constexpr uint32_t GPIO_HIGH_C = 1UL << 6;         // PC6 High
+constexpr uint32_t GPIO_LOW_C  = 1UL << (6 + 16);  // PC6 Low
+constexpr uint32_t GPIO_HIGH_D = 1UL << 11;        // PD11 High
+constexpr uint32_t GPIO_LOW_D  = 1UL << (11 + 16); // PD11 Low
+constexpr uint32_t GPIOC_BSRR  = GPIOC_BASE + offsetof(GPIO_TypeDef, BSRR);
+constexpr uint32_t GPIOD_BSRR  = GPIOD_BASE + offsetof(GPIO_TypeDef, BSRR);
+
+constexpr gpdma::LLI_12BSD_t make_gpio_write(const uint32_t& val, uint32_t bsrr)
+{
+    return {
+        .CTR1 = 0x0002'4002UL,
+        .CTR2 = 0x010B'0200UL,
+        .CBR1 = 4UL,
+        .CSAR_pointer = &val,
+        .CDAR = bsrr
+    };
+}
+
+constexpr auto initList = gpdma::make_list<AppGroup, Init>(
+    gpdma::make_chain(
+        make_gpio_write(GPIO_HIGH_C, GPIOC_BSRR), // 0: PC6 High
+        make_gpio_write(GPIO_LOW_C,  GPIOC_BSRR)  // 1: PC6 Low (auto-links to Loop)
+    )
+);
+constexpr auto loopList = gpdma::make_list<AppGroup, Loop>(
+    gpdma::make_chain(
+        make_gpio_write(GPIO_HIGH_D, GPIOD_BSRR), // 2: PD11 High
+        make_gpio_write(GPIO_LOW_D,  GPIOD_BSRR)  // 3: PD11 Low
+    )
 );
 
-constexpr auto GPIO = make_lli(
-    LLI_12BSD_t{},
-    LLI_1BSD_t{}
+[[gnu::section(".lli_data_0")]] // Place in a 64 KiB-aligned section (see Placement Rules)
+constexpr auto ROOT = gpdma::finalize_group(
+    gpdma::make_group(
+        initList,
+        loopList,
+        gpdma::jump<gpdma::list_tail<AppGroup, Loop>, gpdma::list_entry<AppGroup, Loop>>{} // 3 -> 2
+    )
 );
 
-constexpr auto ROOT = [] {
-    auto root = make_lli_group(SPI, GPIO);
+using Entry = gpdma::list_entry<AppGroup, Init>;
 
-    // Jump from the last SPI node to the first GPIO node.
-    patch_jump<node_at<0, 2>, node_at<1, 0>>(root);
+static_assert(gpdma::is_finalized_group_v<decltype(ROOT)>);
+static_assert(gpdma::check::group<Entry>(ROOT));
+static_assert(gpdma::check::settings(ROOT));
+static_assert(gpdma::check::nodes_reachable<Entry>(ROOT));
+static_assert(!gpdma::check::uses_2d(ROOT));
 
-    // Jump from the last GPIO node back to the first SPI node.
-    patch_jump<node_at<1, 1>, node_at<0, 0>>(root);
-
-    return root;
-}();
-
-static_assert(validate_root(ROOT));
+// Runtime (while GPDMA channel is disabled, after preparing null LLI0)
+GPDMA1_Channel0->CCR |= DMA_CCR_RESET;
+while ((GPDMA1_Channel0->CCR & DMA_CCR_RESET) != 0U) {}
+GPDMA1_Channel0->CBR1 = 0U;
+gpdma::load<Entry>(*GPDMA1_Channel0, ROOT);
+GPDMA1_Channel0->CCR |= DMA_CCR_EN;
 ```
 
-### `node_at<>` Indexing Model
+![Logic analyzer waveform](docs/logic_analyzer.png)
 
-`node_at<ChainIndex, NodeIndex>` identifies a node within a ROOT using two
-zero-based indices:
+> Hardware capture example (STM32U575): transitions from the initialization sequence (`0 → 1 → 2`) into the loop body (`2 → 3 → 2 → ...`) with zero CPU intervention.
 
-- `ChainIndex`: the position of the chain passed to `make_lli_group()`
-- `NodeIndex`: the position of the node within that chain
+### Static Validation API (`namespace gpdma::check`)
 
-`node_at<>` is not an absolute node index across the entire ROOT.
+All public static validators are unified under `namespace gpdma::check` (legacy validator member functions on `descriptor_dispatch_layout` have been removed).
 
-For example:
+- Chain preset: `gpdma::check::group<Entry>(root)`
+- Dispatcher preset: `gpdma::check::dispatcher<Entry, DispatchLayout>(image, execution_root, steps)`
+- Individual checks: `check::links`, `check::settings`, `check::entry_init`, `check::selector_preserved`, `check::no_empty_loops`, `check::acyclic`, `check::uses_2d`, `check::nodes_reachable`, `check::steps_reachable`, `check::all_reachable`
+
+> When hosting multiple independent `GroupTag` entry points inside one finalized ROOT (as in `examples/mode_b_and_2d_selftest/user_main.cpp`), run the individual `check::*` checks instead of `check::dispatcher`, because `check::dispatcher` includes whole-ROOT reachability (`all_reachable`).
+
+### Runtime Modification Policy
+
+| Operation | Support | Mechanism |
+|---|---|---|
+| Building/changing topology (add/remove/retype nodes) | **Not supported** (`consteval`-only) | `make_group()` / `finalize_group()` |
+| Updating data/control registers | **Supported** | Write `CSAR`/`CDAR`/`CBR1.BNDT`/`CTR2` in SRAM while GPDMA is stopped or in a safe window |
+| Re-linking predefined nodes/steps | **Supported** | `connect_selector()`, `start_cllr<Pos>(root)`, `set_next()` / `set_end()` |
+
+---
+
+## API Quick Reference
+
+| Category | API | Purpose |
+|---|---|---|
+| **Build & Wire (`consteval`)** | `make_chain(n0, n1, ...)` | Build a physical node sequence (Chain) |
+| | `make_list<G, L>(chain)` | Tag a Chain with `GroupTag` / `ListTag` |
+| | `make_group(items...)` | Compose Lists, subgroups, and wiring declarations into a `group` |
+| | `instantiate<InstanceTag>(group)` | Reuse/clone an existing `group` wrapped in `instanced_tag<InstanceTag, OrigG>` |
+| | `jump<From, To>{}` | Declarative link wiring (`From` → `To`) |
+| | `end_list(list)` / `end_node<Pos>{}` | Declare explicit termination (`CLLR = 0`; `end_list` is a `consteval` wrapper function) |
+| | `finalize_group(group)` | Finalize into `finalized_group` (required by `load()`) |
+| **Named Positions** | `list_entry<G, L>` / `list_tail<G, L>` / `node_at<G, L, N>` | Address a List's entry, tail, or `N`-th node |
+| **Descriptor Dispatcher** | `make_dispatch_pair<ExecutorLLI>(selector)` / `make_dispatch_pair(selector, initial_exec)` | Build adjacent Selector + Executor pair |
+| | `descriptor_dispatch_layout<Sel, Exe, Root>` | Define dispatcher layout traits |
+| | `plan_fixed_steps(...)` / `plan_fixed_step_ring(...)` → `.bind(steps, exec_root)` (also `make_steps` / `make_step_ring` / `make_step`) | Build Mode A (fixed-slot array, 12B header) |
+| | `plan_steps(...)` / `plan_step_ring(...)` → `.bind(steps, exec_root)` | Build Mode B (variable-size packed chain, 16B header) |
+| | `set_next<From, To>(steps, exec_root)` / `set_next(steps, from, to, exec_root)` / `set_end<Idx>(steps)` / `set_end(steps, idx)` | Runtime link patching (Mode A & Mode B) |
+| | `initialize_selector(root, exec_root, steps, start_at<I>{})` | Initialize Selector before enabling DMA |
+| | `connect_selector(exec_root, steps, idx, policy)` | Runtime index switch (`auto_dispatch{}` / `literal_dispatch{}` / `table_dispatch{}`) |
+| **Static Checks (`gpdma::check`)** | `check::group<Entry>(root)` / `check::dispatcher<Entry, Layout>(...)` | Recommended composite checks |
+| | `check::links`, `check::settings`, `check::entry_init`, `check::selector_preserved`, `check::no_empty_loops`, `check::acyclic`, `check::uses_2d`, `check::nodes_reachable`, `check::steps_reachable`, `check::all_reachable` | Individual static checks |
+| **Runtime Load & Helpers** | `load<Entry>(ch, root)` | Load `CLBAR` / `CLLR` into a disabled channel |
+| | `start_cllr<Pos>(root)` | Compute compile-time `CLLR` jump value for `Pos` |
+
+---
+
+## Descriptor Dispatcher (Mode A / Mode B)
+
+Allows a single channel to switch between transfer descriptors using self-modifying LLIs:
+
+- **Mode A (fixed-slot array, 12B header)**: `descriptor_step<ExecutorImage>` / `fixed_descriptor_step_chain` updating `CSAR` / `CDAR` / `CLLR`. Supports all 127 `DESC_*` and all 128 `LLI_*` types.
+- **Mode B (variable-size packed chain, 16B header)**: `descriptor_step_chain` updating `CBR1` / `CSAR` / `CDAR` / `CLLR` to pack heterogeneous `DESC_*` / `LLI_*` steps tightly.
+- **Runtime `connect_selector()` policies**: `auto_dispatch{}` (default: `literal_dispatch` for `N <= 6`, `table_dispatch` for `N > 6`), `literal_dispatch{}` (0B `.rodata`), and `table_dispatch{}` (`N × 8B` table, branchless O(1)).
+
+### Minimal Mode A Example (Fixed-Slot Array)
 
 ```cpp
-constexpr auto ROOT = make_lli_group(
-    SPI_REINIT, // chain 0: node 0, node 1
-    SPI_TX_DAT, // chain 1: node 0
-    GPIO_HI     // chain 2: node 0
+using namespace gpdma;
+struct App; struct Dispatch;
+using Sel = list_entry<App, Dispatch>;
+using Exe = list_tail<App, Dispatch>;
+
+constexpr auto ROOT = finalize_group(make_group(
+    make_list<App, Dispatch>(make_dispatch_pair<LLI_12BSD_t>(
+        LLI_12BSD_t{ .CTR1 = kCtr1, .CTR2 = kCtr2 }
+    ))
+));
+using root_t = std::remove_cv_t<decltype(ROOT)>;
+using layout_t = descriptor_dispatch_layout<Sel, Exe, root_t>;
+extern root_t EXEC_ROOT;
+
+// Build a ring of fixed-size steps (2-stage: plan_fixed_step_ring -> bind)
+constexpr auto PLAN_A = layout_t::plan_fixed_step_ring(
+    DESC_12BSD_t{ .CTR1 = kCtr1, .CTR2 = kCtr2, .CBR1 = kLen, .CSAR_pointer = src0, .CDAR = kDst },
+    DESC_12BSD_t{ .CTR1 = kCtr1, .CTR2 = kCtr2, .CBR1 = kLen, .CSAR_pointer = src1, .CDAR = kDst }
 );
+constexpr decltype(PLAN_A)::type STEPS_A = PLAN_A.bind(STEPS_A, EXEC_ROOT);
+
+// During SRAM2 image init (or at runtime)
+layout_t::initialize_selector(img, EXEC_ROOT, STEPS_A, start_at<0>{});
+layout_t::connect_selector(EXEC_ROOT, STEPS_A, idx); // auto_dispatch{}
 ```
 
-The following positions are valid:
+### Minimal Mode B Example (Variable-Size Packed Chain)
 
 ```cpp
-node_at<0, 0> // First node of SPI_REINIT
-node_at<0, 1> // Second node of SPI_REINIT
-node_at<1, 0> // First node of SPI_TX_DAT
-node_at<2, 0> // First node of GPIO_HI
+// Pack heterogeneous LLI_* / DESC_* steps tightly (2-stage: plan_steps -> bind)
+constexpr auto PLAN_B = layout_t::plan_steps(
+    LLI_12BSD_t{ .CTR1 = kCtr1, .CTR2 = kCtr2, .CBR1 = 8, .CSAR_pointer = src0, .CDAR_pointer = dst0, .CLLR = start_cllr<Sel>(ROOT) },
+    LLI_BSD_t  { .CBR1 = 12, .CSAR_pointer = src1, .CDAR_pointer = dst1, .CLLR = 0U }
+);
+using root_t = std::remove_cv_t<decltype(ROOT)>;
+extern root_t EXEC_ROOT;
+constexpr decltype(PLAN_B)::type STEPS_B = PLAN_B.bind(STEPS_B, EXEC_ROOT);
+
+// Runtime start-step switch (works even when STEPS_B is in Flash .rodata)
+layout_t::connect_selector(EXEC_ROOT, STEPS_B, idx, table_dispatch{});
+// Both Mode A and Mode B support runtime link patching when steps are in RAM:
+//   layout_t::set_next(steps, from_idx, to_idx, EXEC_ROOT);
+//   layout_t::set_end(steps, idx);
 ```
 
-The following positions are invalid:
+See [examples/spi_descriptor_dispatch/user_main.cpp](examples/spi_descriptor_dispatch/user_main.cpp) (Mode A) and [examples/mode_b_and_2d_selftest/user_main.cpp](examples/mode_b_and_2d_selftest/user_main.cpp) (Mode B + runtime `connect_selector` + 2D) for complete examples. Earlier development snapshots remain preserved on the `v2.0.0-rc.1` Git tag.
 
-```cpp
-node_at<0, 2> // Chain 0 has no third node
-node_at<0, 3> // This does not mean the fourth node in the ROOT
-```
+---
 
-`make_lli()` defines one chain, while `make_lli_group()` stores multiple chains
-in a ROOT. `patch_jump<FROM, TO>()` and `load_lli<POSITION>()` use this pair of
-chain and in-chain node indices.
+## Placement Rules (64 KiB Alignment, Flash vs SRAM, Cortex-M7 Cache)
 
-The current API does not provide flat ROOT-wide addressing such as
-`node_at<AbsoluteIndex>`.
+- **One finalized ROOT per 64 KiB section**: The section base address must have its lower 16 bits equal to `0x0000`. To host multiple independent sequences in one window, combine them under distinct `GroupTag`s in a single finalized ROOT and switch with `gpdma::load<Entry>()`.
+- **Flash direct placement vs SRAM placement**: Purely static ROOTs that do not use Descriptor Dispatcher or runtime patching can be placed directly in a 64 KiB-aligned Flash section with `constexpr` (e.g., `.lli_data_0` in `examples/tim_gpio_toggle/user_main.cpp`). ROOTs modified at runtime or used by a Dispatcher must be placed in SRAM (e.g., `.SRAM2`) with `constinit` and copied from ROM in `Reset_Handler`.
+- **Cortex-M7 (e.g., STM32H7S3) D-Cache note**: When D-Cache is enabled, mark writable LLI regions and DMA buffers as Non-Cacheable via the MPU or call `SCB_CleanDCache_by_Addr()` before starting DMA. DTCM and ITCM are not accessible by GPDMA.
 
-## API Responsibilities
-
-### Responsibilities of This Library
-
-- Construct LLI structures
-- Generate links
-- Validate link structures
-- Load CLBAR and CLLR
-
-### Responsibilities Left to the Application
-
-- Start DMA channels
-- Stop DMA channels
-- Configure DMA request lines and triggers
-- Configure peripherals
-
-These operations intentionally remain under application control. This split
-allows all required channels to be loaded first and then enabled with timing
-chosen by the application, including synchronized multi-channel startup.
-
-## LLI Placement and DMA Start
-
-CLLR.LA is an offset from the 64 KiB boundary configured in CLBAR, not an
-offset relative to the current LLI address. If the ROOT is placed at boundary
-address `B`, an LLI at offset `O` within the ROOT is fetched from `B + O`.
-
-### ROOT and the CLBAR Address Space
-
-A ROOT represents one CLBAR address space. All LLI nodes referenced by its
-links must be in the same 64 KiB CLBAR window, and generated `CLLR.LA` values
-are offsets from the ROOT base. Use a separate linker section for each
-independent ROOT, for example `.lli_data_0`, `.lli_data_1`, and
-`.lli_data_ram`. Placing multiple independent ROOTs into one aligned block
-does not align each ROOT individually.
-
-```text
-64 KiB boundary B (= CLBAR)
-|
-`-- ROOT (offset 0)
-    |-- LLI A --CLLR.LA=0x18--> LLI B at B + 0x18
-    |-- ...
-    `-- LLI B
-        ROOT size <= 0x10000
-```
-
-With GNU ld, place the ROOT in a dedicated input section and align its output
-section to a 64 KiB boundary:
-
-```cpp
-[[gnu::used]]
-[[gnu::section(".lli_data_0")]]
-constexpr auto ROOT = /* make_lli_group(...) */;
-
-// Call after configuring the request/trigger, while the channel is stopped.
-load_lli<node_at<0, 0>>(dma, ROOT);
-
-// Enable after all required channels have been prepared.
-dma.CCR |= 0x0000'0001U;
-```
-
-Example GNU ld linker-script section:
+Example linker section snippet for SRAM2 execution ROOT:
 
 ```ld
-.lli_block_0 ALIGN(0x10000) :
+.SRAM2 :
 {
-  _lli0_start = .;
-  KEEP(*(.lli_data_0*))
-  . = ALIGN(4);
-  _lli0_end = .;
-} > ROM
-ASSERT((_lli0_end - _lli0_start) <= 0x10000,
-       "LLI block exceeds 64KB")
+    . = ALIGN(4);
+    _sram2_start = .;
+    KEEP(*(.SRAM2))
+    KEEP(*(.SRAM2.*))
+    . = ALIGN(4);
+    _sram2_end = .;
+} > SRAM2 AT > ROM
+
+_sram2_load = LOADADDR(.SRAM2);
+ASSERT((_sram2_load & 3) == 0, "Error: _sram2_load must be 4-byte aligned!");
+ASSERT((ADDR(.SRAM2) & 0xFFFF) == 0, "Error: .SRAM2 must be 64 KiB aligned!");
+ASSERT(SIZEOF(.SRAM2) <= 0x10000, "Error: .SRAM2 exceeds 64 KiB!");
+ASSERT(((_sram2_end - _sram2_start) & 3) == 0, "Error: .SRAM2 size must be 4-byte aligned!");
 ```
 
-In this repository's linker script, `KEEP(*(.lli_data_0*))` collects input
-sections whose names match `.lli_data_0*`. An ordinary `constexpr` variable
-does not enter this section just because it is `constexpr`; it would need an
-explicit matching section attribute (or another compiler/linker rule that
-places it in a matching input section). However, any matching input section
-is collected by the wildcard and can share the aligned output block. Keep
-each ROOT's matching input section dedicated to that ROOT, and check the
-linker map to confirm the ROOT symbol itself is 64 KiB aligned and the ROOT
-fits within its window. The block size assertion alone does not prove that
-every object inside the block is an independently aligned ROOT.
+Copy `_sram2_load` into `_sram2_start.._sram2_end` inside `Reset_Handler` after `SystemInit()` and before `.data`/`.bss` initialization.
 
-The library is designed for `constexpr` use, but is not limited to it.
-`make_lli_group()` and `patch_jump()` can also be called at runtime to
-construct or modify a ROOT; CLLR generation and validation then happen at
-runtime as well. Completing the ROOT at compile time avoids runtime
-construction work and lets the finished LLI data be passed directly to DMA.
-For runtime-created ROOTs, the generated links and memory placement must meet
-the same structural assumptions. The application must also ensure that a
-ROOT in SRAM remains alive while DMA uses it, that CPU/DMA visibility and any
-required cache maintenance are handled, and that the ROOT is placed at a
-valid CLBAR boundary. `validate_root()` can participate in constant
-evaluation, but an ordinary function call does not force compile-time
-validation.
+---
 
-`load_lli()` sets only CLBAR and CLLR. It does not stop or enable the channel.
-Call it while the channel is stopped because both registers are locked while
-`CCR.EN == 1`. DMA request/trigger configuration, stopping, enabling, and
-status/error handling remain the caller's responsibility. `load_lli()` also
-does not verify placement. Check the ROOT address and size in the linker map,
-and confirm from the target device documentation that DMA can access the
-selected memory.
+## Examples (`examples/`)
 
-For an STM32U575 linker-script example in this repository, see
-[`../STM32U575xx_FLASH.ld`](../STM32U575xx_FLASH.ld).
+- [examples/constexpr_example.cpp](examples/constexpr_example.cpp): Minimal compile-time verification example (syntax-checked in CI on GCC, Clang, and `arm-none-eabi-g++`)
+- [examples/tim_gpio_toggle/user_main.cpp](examples/tim_gpio_toggle/user_main.cpp): STM32U575 `LPTIM2` + `GPIOA` loop DMA example
+- [examples/spi_descriptor_dispatch/user_main.cpp](examples/spi_descriptor_dispatch/user_main.cpp): STM32U575 Mode A Descriptor Dispatch (GPIOD double toggle → SPI TX loop)
+- [examples/mode_b_and_2d_selftest/user_main.cpp](examples/mode_b_and_2d_selftest/user_main.cpp): STM32U575 Mode B (heterogeneous 7-step packed chain + dynamic `CLLR` branch), runtime `connect_selector` policies, and 2D rectangle copy self-test (`GPDMA1_Channel12`)
 
-## What `validate_root()` Checks
+`examples/*/user_main.cpp` are integration snippets intended to be dropped into an existing STM32CubeMX / bare-metal project (providing `user_main.h` and `stm32u575xx.h`). STMicroelectronics-derived files (`.s` / `.ld`) are intentionally excluded from `examples/`.
 
-`validate_root(ROOT)` answers a focused question: **can the DMA interpret this
-link structure?** It verifies that each CLLR is either a valid terminal value
-(`0`) or points to an existing LLI in the ROOT with the expected update flags.
-It also checks the ROOT-relative offset range and 4-byte alignment, including
-links changed by `patch_jump()`.
+### SPI Descriptor Dispatch Capture Example (STM32U575)
 
-For example, the following statement requires the link structure to be
-validated at compile time:
+Hardware capture corresponding to `examples/spi_descriptor_dispatch/user_main.cpp` (transitions from `PD11` toggle pulses into periodic SPI burst transfers without CPU intervention).
 
-```cpp
-static_assert(validate_root(ROOT));
-```
+![SPI Descriptor Dispatch overview](docs/spi_descriptor_dispatch_overview.png)
 
-Successful validation does **not** mean that the complete DMA configuration is
-correct or that the intended transfer is guaranteed to run. `validate_root()`
-is responsible for the consistency of the link structure and CLLRs. The
-caller must still confirm:
+| Burst | Time (s) | Transmitted bytes (10 B, MOSI) | Step |
+|---|---|---|---|
+| #1 | `1.830832` | `10, 11, 12, 13, 14, 15, 16, 17, 18, 19` | Step 0 |
+| #2 | `1.831830` | `0, 1, 2, 3, 4, 5, 6, 7, 8, 9` | Step 1 |
+| #3 | `1.832829` | `40, 41, 42, 43, 44, 45, 46, 47, 48, 49` | Step 2 |
+| #4 | `1.833827` | `12, 13, 14, 15, 16, 17, 18, 19, 20, 21` | Step 3 |
+| #5 | `1.834825` | `10, 11, 12, 13, 14, 15, 16, 17, 18, 19` | Step 0 (loop) |
 
-- That the source and destination addresses and transfer widths meet the
-  peripheral requirements
-- That the correct DMA request line and trigger are selected
-- That the ROOT and transfer data are placed in memory accessible to the DMA
-- That linker placement, memory attributes, and cache management are
-  appropriate for the target device
-- That the link graph implements the application's intended state machine
-- That all required nodes are reachable from the selected start node
+Source data: [spi_descriptor_dispatch_capture.csv](docs/spi_descriptor_dispatch_capture.csv)
 
-In other words, `validate_root(ROOT) == true` means that the links are encoded
-in a form the DMA can follow. It does not prove that the DMA operation is
-correct for the application's purpose.
+<details>
+<summary>Zoomed SPI decode (10–19 → 0–9 → 40–49 → 12–21 loop)</summary>
 
-`CLLR == 0` is treated as a valid terminal link. Detecting unintended
-termination or unreachable nodes requires separate validation based on the
-application's requirements.
+![SPI Descriptor Dispatch decode](docs/spi_descriptor_dispatch_decode.png)
 
-## Validation Status and Limitations
+</details>
 
-- Constexpr generation and link validation were checked with GNU Arm Embedded
-  Toolchain 14.3.1 in C++20 mode.
-- ROOT-relative CLLR.LA behavior and a specific GPIO DMA loop were verified on
-  STM32U575 hardware.
-- Devices other than STM32U575, memory regions, and transfer configurations
-  have not been verified. Other devices with the same GPDMA linked-list
-  architecture may work, but require individual validation.
-- A valid LLI layout does not guarantee correct transfer widths, addresses,
-  request lines, or other DMA settings.
-- `make_lli_group()` and `validate_root()` can be used in constant
-  expressions, but ordinary calls do not force compile-time evaluation. Use
-  `static_assert(validate_root(ROOT))` or another constant-expression context
-  to require compile-time validation.
-- `load_lli()` is a runtime function that configures only CLBAR/CLLR on a
-  stopped channel. Enabling the channel and aligning the ROOT are the caller's
-  and linker's responsibilities, respectively.
+---
 
-### Example of Generated Runtime Code
+## Generated Code & ELF Excerpt
 
-The `user_main::userMain()` disassembly was inspected using GNU Arm Embedded
-Toolchain 14.3.1, targeting Cortex-M33 with `-Og`. The instructions generated
-for loading an LLI into a stopped channel were:
+Build output from `examples/mode_b_and_2d_selftest` (STM32U575, `arm-none-eabi-g++ -Og`):
+
+### 1. `gpdma::load<Entry>()` and start (`arm-none-eabi-objdump -d`)
+
+All offset calculations and `CLLR` encoding are folded at compile time, reducing runtime execution to four instructions writing `CLBAR` / `CLLR` plus setting `CCR.EN`.
 
 ```asm
-ldr     r2, [pc, ...]       ; ROOT address: 0x08010000
-str     r2, [r3, #0x50]     ; CLBAR
-ldr     r2, [pc, ...]       ; precomputed start CLLR: 0xF8010000
-str.w   r2, [r3, #0xCC]     ; CLLR
+; ch.CBR1 = 0U;
+ 8000a76: 2200          movs   r2, #0
+ 8000a78: f8c3 2098     str.w  r2, [r3, #152]   @ CBR1 (0x98)
+
+; gpdma::load<DispatchSelector>(ch, EXEC_ROOT);
+ 8000a7c: 4a3d          ldr    r2, [pc, #244]   @ 0x20030000 (EXEC_ROOT -> CLBAR)
+ 8000a7e: 651a          str    r2, [r3, #80]    @ CLBAR (0x50)
+ 8000a80: 4a3d          ldr    r2, [pc, #244]   @ 0xf8010000 (start_cllr -> CLLR)
+ 8000a82: f8c3 20cc     str.w  r2, [r3, #204]   @ CLLR  (0xcc)
+
+; ch.CCR |= DMA_CCR_EN;
+ 8000a86: 6e5a          ldr    r2, [r3, #100]   @ CCR   (0x64)
+ 8000a88: f042 0201     orr.w  r2, r2, #1
+ 8000a8c: 665a          str    r2, [r3, #100]   @ CCR   (0x64)
+
+; Literal pool
+ 8000b74: 20030000      .word  0x20030000       @ EXEC_ROOT (SRAM2 64 KiB aligned)
+ 8000b78: f8010000      .word  0xf8010000       @ DispatchSelector CLLR
 ```
 
-The literal pool contained the ROOT address `0x08010000` for CLBAR and the
-precomputed start CLLR `0xF8010000` generated from `node_at<0, 0>`. In this
-build, `load_lli()` was inlined to two stores, one to CLBAR and one to CLLR.
-It performed no link traversal, CLLR calculation, alignment check, channel
-enable, or function call.
+### 2. Section placement & zero dynamic initializers (`readelf -S` / `nm`)
 
-This result applies only to the inspected source, target, toolchain, and build
-configuration. Source changes, link placement, compiler versions, and
-optimization settings may change addresses, registers, and instruction forms.
+```text
+# arm-none-eabi-readelf -S
+  [Nr] Name      Type      Addr     Off    Size   ES Flg Lk Inf Al
+  [ 3] .rodata   PROGBITS  08001280 002280 0004a8 00   A  0   0  4
+  [14] .SRAM2    PROGBITS  20030000 003000 000070 00  WA  0   0  4
 
-## Compile-Only Example
+# arm-none-eabi-nm -C -S
+20030000 0000006c D selftest_lli::EXEC_ROOT     (108 B, static in .SRAM2)
+0800155c 000000f8 r selftest_lli::MODE_B_STEPS  (248 B, static in .rodata)
 
-[`examples/constexpr_example.cpp`](examples/constexpr_example.cpp) demonstrates
-ROOT generation, jumps, and validation without requiring hardware. From this
-directory, compile it with:
-
-```sh
-c++ -std=c++20 -Iinclude -fsyntax-only examples/constexpr_example.cpp
+# _GLOBAL__sub_I_* (dynamic initializers): 0
 ```
 
-This directory also defines the header-only CMake target `gpdma_lli`. To use
-the library from another CMake project, add this directory with
-`add_subdirectory()` and link the target:
+---
 
-```cmake
-add_subdirectory(path/to/gpdma_lli)
-target_link_libraries(your_target PRIVATE gpdma_lli)
-```
+## Migration Guide (`v1.1.0` → `v2.0.0`)
+
+| `v1.1.0` | `v2.0.0` | Notes |
+|---|---|---|
+| Global namespace | `namespace gpdma` / `gpdma::check` | Internals isolated in `gpdma::detail` |
+| `include/gpdma_lli_t.hpp` | `include/gpdma/lli_t.hpp` | Umbrella `#include "gpdma_lli.hpp"` remains |
+| `make_lli(...)` | `make_chain(...)` | `lli` reserved for hardware LLI types/helpers |
+| `make_lli_group(...)` | `make_list(...)` + `make_group(...)` + `finalize_group(...)` | `consteval`-only, type-enforced finalization |
+| `patch_jump<From, To>(root)` | `jump<From, To>{}` in `make_group(...)` | Declarative wiring, no `__builtin_trap()` |
+| `validate_root(root)` | `gpdma::check::group<Entry>(root)` | Unified under `namespace gpdma::check` |
+| `load_lli<Pos>(ch, root)` | `gpdma::load<Pos>(ch, root)` | Requires `finalized_group` |
+| `CSAR` / `CDAR` (`uint32_t` only) | Added `CSAR_pointer` / `CDAR_pointer` | `const volatile void*` / `volatile void*` |
+
+Key changes since `v2.0.0-rc.1`:
+- Removed legacy public validator member functions from `descriptor_dispatch_layout`; use `gpdma::check::*` exclusively.
+- Changed `CSAR_pointer` / `CDAR_pointer` to `const volatile void*` / `volatile void*`.
+- Standardized CMake target name to `stm32_gpdma_lli::stm32_gpdma_lli`.
+
+---
+
+## Verification Status
+
+### Hardware Verified
+- **STM32U575** (Cortex-M33):
+  - Mode A Descriptor Dispatch loop (GPIOD double toggle followed by SPI TX loop, including cold boot)
+  - Self-test (14/14 ALL PASS) covering Mode B (`descriptor_step_chain` 16B header, heterogeneous 7-step packed chain & dynamic `CLLR` branch), runtime `connect_selector(..., idx, policy)` (`auto_dispatch` / `literal_dispatch` / `table_dispatch` / OOB), and 2D rectangle copy (`LLI_12BSD_3B2_t`, `GPDMA1_Channel12`)
+  - `LPTIM2` + `GPIOA` loop DMA
+- **STM32H7S3** (Cortex-M7):
+  - Production application SPI GPDMA transfer
+
+### Automated Tests (CTest)
+- 35 compile / negative-diagnostic tests (`-std=c++20 -Wall -Wextra -Wno-missing-field-initializers -Wpedantic`)
+- Large-chain stress test (640 nodes under default compiler limits)
+- Standalone self-contained check for all 18 headers (`-Wall -Wextra -Wpedantic -Werror`)
+- Linked ARM Cortex-M33 ELF layout, relocation, and zero-`_GLOBAL__sub_I_*` checks across 7 optimization/LTO configs (`-O0`/`-Og`/`-O2`/`-O3`/`-Os`/`-O2 -flto`/`-Os -flto`)
+- Clang 19 C++20 pedantic compatibility check
+
+---
+
+## Development & AI Usage
+
+`v2.0.0` was designed and verified by the author in collaboration with AI for much of the C++20 template metaprogramming implementation:
+
+- **Author**: Core architecture (standard-layout structs, `offsetof`-based static offset resolution, relocation-complete design), real-world requirements, disassembly/ELF inspection, STM32U575/STM32H7S3 hardware and logic analyzer verification, and final design decisions.
+- **AI assistance**: C++20 template metaprogramming implementation, automated test suite, and documentation drafting.
+
+---
 
 ## License Scope
 
-The MIT License in [`LICENSE`](LICENSE) applies to the GPDMA LLI library files
-[`include/gpdma_lli.hpp`](include/gpdma_lli.hpp),
-[`include/gpdma_lli_t.hpp`](include/gpdma_lli_t.hpp), and
-[`examples/constexpr_example.cpp`](examples/constexpr_example.cpp). It does not
-apply to STM32Cube, CMSIS, other third-party files, or the firmware project as
-a whole; those remain subject to their respective licenses.
+This entire repository (`include/`, `tests/`, `examples/`, `docs/`, `CMakeLists.txt`, `.github/`, and documentation) is provided under the MIT License ([LICENSE](LICENSE)).
 
-When publishing the library as a standalone package, include the library
-headers, README files, LICENSE, CMakeLists.txt, and examples from this
-directory. Do not mix in STM32Cube/CMSIS vendor files or experimental copies.
-
-## Development Acknowledgment
-
-AI assistance was used during development. Hardware validation and final
-design decisions were performed by the author.
-
-## Possible Future Extensions
-
-These are candidates for future feature additions, not requirements for
-completing the current core feature set:
-
-- An explicit `patch_end()` API for terminal links
-- Graph validation for node reachability
-- Utilities for managing multiple ROOTs
-- More examples, such as GPIO waveforms, memory copies, and LCD control
+> Earlier development snapshots (`v2.0.0-rc.1` and prior) remain preserved in history on the `v2.0.0-rc.1` Git tag.
